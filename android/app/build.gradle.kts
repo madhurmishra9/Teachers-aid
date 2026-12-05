@@ -6,7 +6,8 @@ plugins {
 
 android {
     namespace = "com.teachersaid.teachers_aid"
-    compileSdk = flutter.compileSdkVersion
+    // permission_handler_android requires compiling against API 37 (targetSdk is unchanged).
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
