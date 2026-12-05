@@ -250,7 +250,7 @@ void main() {
           kind: LocalServerKind.ollama,
           baseUrl: '',
           model: 'llava',
-          httpClient: MockClient((_) async => http.Response('{"error":"model \"llava\" not found"}', 404)));
+          httpClient: MockClient((_) async => http.Response('{"error":"model llava not found"}', 404)));
       await expectLater(missing.structured(system: [], user: [ContentPart.text('x')], schema: schema),
           throwsA(isA<AiException>().having((e) => e.message, 'message', contains('ollama pull llava'))));
 
