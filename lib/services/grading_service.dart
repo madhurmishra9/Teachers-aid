@@ -12,7 +12,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../models/models.dart';
-import 'claude_client.dart';
+import 'ai_engine.dart';
 import 'store.dart';
 
 const _rubricSchema = {
@@ -96,20 +96,20 @@ class GradingService {
   final AppStore store;
   GradingService(this.store);
 
-  ClaudeClient _client() => ClaudeClient(
-        apiKey: store.settings.apiKey,
-        model: store.settings.model,
-        effort: store.settings.effort,
-      );
+  AiClient _client() => createAiClient(store.settings);
 
-  Future<List<ContentPart>> _filesAsParts(List<String> files) async {
+  Future<List<ContentPart>> _filesAsParts(List<String> files, [AiClient? client]) async {
     final parts = <ContentPart>[];
     for (final f in files) {
       final file = store.mediaFile(f);
       if (!await file.exists()) {
-        throw ClaudeException(
+        throw AiException(
             'File "$f" is not on this device yet. Sync with the device that '
             'captured it first.');
+      }
+      if (client != null && !client.supportsPdf && mediaTypeFor(f) == 'application/pdf') {
+        throw AiException('"$f" is a PDF. The local model can only read images – add photos '
+            'of the pages instead, or switch to the online model in Settings.');
       }
       parts.add(await preparePart(await file.readAsBytes(), f));
     }
@@ -123,18 +123,18 @@ class GradingService {
       final user = <ContentPart>[];
       if (exam.questionPaperFiles.isNotEmpty) {
         user.add(ContentPart.text('QUESTION PAPER (all pages follow):'));
-        user.addAll(await _filesAsParts(exam.questionPaperFiles));
+        user.addAll(await _filesAsParts(exam.questionPaperFiles, client));
       }
       if (exam.answerKeyFiles.isNotEmpty) {
         user.add(ContentPart.text('ANSWER KEY / MARKING SCHEME (all pages follow):'));
-        user.addAll(await _filesAsParts(exam.answerKeyFiles));
+        user.addAll(await _filesAsParts(exam.answerKeyFiles, client));
       }
       if (exam.answerKeyText.trim().isNotEmpty) {
         user.add(ContentPart.text(
             'ANSWER KEY / NOTES TYPED BY THE TEACHER:\n${exam.answerKeyText}'));
       }
       if (user.isEmpty) {
-        throw ClaudeException(
+        throw AiException(
             'Add the question paper and/or the answer key first.');
       }
       user.add(ContentPart.text(
@@ -157,13 +157,17 @@ class GradingService {
         user: user,
         schema: _rubricSchema,
       );
-      return (res['questions'] as List)
+      final questions = (res['questions'] as List? ?? []).whereType<Map>().toList();
+      if (questions.isEmpty) {
+        throw AiException('No questions were found. Check that the question paper pages are clear.');
+      }
+      return questions
           .map((q) => RubricQuestion(
-                number: '${q['number']}',
-                question: q['question'] ?? '',
-                maxMarks: (q['max_marks'] as num).toDouble(),
-                modelAnswer: q['model_answer'] ?? '',
-                markingCriteria: q['marking_criteria'] ?? '',
+                number: '${q['number'] ?? ''}',
+                question: '${q['question'] ?? ''}',
+                maxMarks: asDouble(q['max_marks']),
+                modelAnswer: '${q['model_answer'] ?? ''}',
+                markingCriteria: '${q['marking_criteria'] ?? ''}',
               ))
           .toList();
     } finally {
@@ -232,23 +236,23 @@ class GradingService {
 
   /// Grades a single answer sheet and stores the result on [script].
   Future<void> gradeScript(Exam exam, AnswerScript script,
-      {ClaudeClient? client}) async {
+      {AiClient? client}) async {
     final own = client == null;
     final c = client ?? _client();
     try {
       if (exam.rubric.isEmpty) {
-        throw ClaudeException(
+        throw AiException(
             'This exam has no marking scheme yet. Build it from the question '
             'paper and answer key first.');
       }
       if (script.pageFiles.isEmpty) {
-        throw ClaudeException('This answer sheet has no pages.');
+        throw AiException('This answer sheet has no pages.');
       }
       final roster = store.studentsOf(exam.classId);
       final user = <ContentPart>[];
       for (var i = 0; i < script.pageFiles.length; i++) {
         user.add(ContentPart.text('Answer sheet page ${i + 1}:'));
-        user.addAll(await _filesAsParts([script.pageFiles[i]]));
+        user.addAll(await _filesAsParts([script.pageFiles[i]], c));
       }
       user.add(ContentPart.text(
           'Grade this answer sheet (${script.pageFiles.length} page(s)) '
@@ -261,9 +265,10 @@ class GradingService {
       );
 
       // Normalise: keep scheme order, clamp marks, fill in anything missing.
+      final returned = (res['questions'] as List? ?? []).whereType<Map>().toList();
       final byNumber = <String, Map>{};
-      for (final q in (res['questions'] as List)) {
-        byNumber[_norm('${q['number']}')] = q as Map;
+      for (final q in returned) {
+        byNumber[_norm('${q['number']}')] = q;
       }
       final grades = <QuestionGrade>[];
       final usedKeys = <String>{};
@@ -272,35 +277,35 @@ class GradingService {
         var q = byNumber[_norm(rq.number)];
         if (q != null) {
           usedKeys.add(_norm(rq.number));
-        } else if (i < (res['questions'] as List).length) {
-          final cand = (res['questions'] as List)[i] as Map;
+        } else if (i < returned.length) {
+          final cand = returned[i];
           if (!usedKeys.contains(_norm('${cand['number']}'))) q = cand;
         }
         final awarded = q == null
             ? 0.0
-            : ((q['awarded'] as num?)?.toDouble() ?? 0).clamp(0.0, rq.maxMarks);
+            : asDouble(q['awarded']).clamp(0.0, rq.maxMarks);
         grades.add(QuestionGrade(
           number: rq.number,
           awarded: awarded.toDouble(),
           maxMarks: rq.maxMarks,
           reason: q == null
               ? 'The grader returned no result for this question – please check.'
-              : (q['reason'] ?? ''),
-          studentAnswerSummary: q?['student_answer_summary'] ?? '',
-          page: (q?['page'] as num?)?.toInt() ?? 0,
-          yPosition: ((q?['y_position'] as num?)?.toDouble() ?? 0).clamp(0.0, 1.0),
+              : '${q['reason'] ?? ''}',
+          studentAnswerSummary: '${q?['student_answer_summary'] ?? ''}',
+          page: asDouble(q?['page']).toInt(),
+          yPosition: asDouble(q?['y_position']).clamp(0.0, 1.0),
         ));
       }
 
       script
         ..grades = grades
-        ..detectedName = res['student_name'] ?? ''
-        ..detectedRoll = res['roll_number'] ?? ''
-        ..overallFeedback = res['overall_feedback'] ?? ''
+        ..detectedName = '${res['student_name'] ?? ''}'
+        ..detectedRoll = '${res['roll_number'] ?? ''}'
+        ..overallFeedback = '${res['overall_feedback'] ?? ''}'
         ..error = ''
         ..teacherEdited = false;
 
-      final matched = res['matched_student_id'] as String? ?? '';
+      final matched = '${res['matched_student_id'] ?? ''}';
       script.studentId ??= roster.any((s) => s.id == matched)
           ? matched
           : _matchStudent(roster, script.detectedName, script.detectedRoll);
@@ -405,11 +410,7 @@ class BatchGrader extends ChangeNotifier {
     log.clear();
     notifyListeners();
 
-    final client = ClaudeClient(
-      apiKey: store.settings.apiKey,
-      model: store.settings.model,
-      effort: store.settings.effort,
-    );
+    final client = createAiClient(store.settings);
     var index = 0;
     Future<void> worker() async {
       while (!_cancel) {
@@ -426,7 +427,7 @@ class BatchGrader extends ChangeNotifier {
           failed++;
           log.add('${script.detectedName.isEmpty ? 'Sheet' : script.detectedName}: $e');
           // A bad key or missing scheme will fail every sheet – stop early.
-          if (e is ClaudeException && (e.status == 401 || e.status == 403)) {
+          if (e is AiException && (e.status == 401 || e.status == 403)) {
             _cancel = true;
           }
         }
@@ -436,7 +437,7 @@ class BatchGrader extends ChangeNotifier {
       }
     }
 
-    final workers = store.settings.concurrency.clamp(1, 16);
+    final workers = aiConcurrency(store.settings);
     await Future.wait(List.generate(workers, (_) => worker()));
     for (final s in queue.where((s) => s.status == ScriptStatus.grading)) {
       s.status = ScriptStatus.pending;

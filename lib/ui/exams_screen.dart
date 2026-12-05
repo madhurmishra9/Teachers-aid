@@ -4,10 +4,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../models/models.dart';
+import '../services/ai_engine.dart';
 import '../services/excel_export.dart';
 import '../services/grading_service.dart';
 import '../services/pdf_export.dart';
 import '../services/store.dart';
+import 'ai_engine_widgets.dart';
 import 'common.dart';
 import 'scan_screen.dart';
 import 'script_screen.dart';
@@ -358,6 +360,8 @@ class _SetupTabState extends State<_SetupTab> {
           ),
         ),
         const SizedBox(height: 8),
+        const Align(alignment: Alignment.centerLeft, child: AiEngineChip()),
+        const SizedBox(height: 4),
         FilledButton.icon(
           onPressed: building ? null : () => _build(store),
           icon: building
@@ -469,6 +473,7 @@ class _SheetsTabState extends State<_SheetsTab> {
       Padding(
         padding: const EdgeInsets.all(12),
         child: Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          const AiEngineChip(),
           FilledButton.tonalIcon(
             onPressed: () => Navigator.push(
                 context, MaterialPageRoute(builder: (_) => ScanScreen(examId: exam.id))),
@@ -513,7 +518,7 @@ class _SheetsTabState extends State<_SheetsTab> {
             const SizedBox(height: 4),
             Text('Checked ${grader.done} of ${grader.total}'
                 '${grader.failed > 0 ? ' · ${grader.failed} failed' : ''}'
-                ' · ${store.settings.concurrency} at a time'),
+                ' · ${aiConcurrency(store.settings)} at a time'),
           ]),
         ),
       if (all.isNotEmpty)

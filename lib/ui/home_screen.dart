@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../models/models.dart';
+import '../services/ai_engine.dart';
 import '../services/grading_service.dart';
 import '../services/store.dart';
 import '../services/sync/sync_manager.dart';
@@ -54,12 +55,14 @@ class HomeScreen extends StatelessWidget {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          if (store.settings.apiKey.isEmpty)
+          if (!aiEngineReady(store.settings))
             Card(
               color: t.colorScheme.tertiaryContainer,
               child: ListTile(
                 leading: const Icon(Icons.key),
-                title: const Text('Add your Claude API key to enable AI paper checking and paper setting'),
+                title: Text(store.settings.useLocalAi
+                    ? 'Choose a local AI model to enable paper checking and paper setting'
+                    : 'Add a Claude API key (online) or choose a local AI model to enable paper checking and paper setting'),
                 subtitle: const Text('Attendance, class lists, Excel reports and sync work without it.'),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => onNavigate(6),

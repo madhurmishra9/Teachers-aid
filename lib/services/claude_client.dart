@@ -7,18 +7,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
-import 'package:image/image.dart' as img;
+import 'ai_client.dart';
 
-class ClaudeException implements Exception {
-  final String message;
-  final int? status;
-  final bool retryable;
-  ClaudeException(this.message, {this.status, this.retryable = false});
-  @override
-  String toString() => message;
-}
+export 'ai_client.dart';
 
 /// Models offered in Settings. Opus is the most accurate for handwriting and
 /// judgement; Sonnet / Haiku are cheaper for very large batches.
@@ -30,47 +22,7 @@ const claudeModels = <String, String>{
 
 const effortLevels = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-/// One piece of user content: text, an image or a PDF.
-class ContentPart {
-  final String? text;
-  final Uint8List? bytes;
-  final String? mediaType; // image/jpeg, image/png, application/pdf…
-  final bool cache; // put a cache breakpoint after this block
-
-  ContentPart.text(this.text, {this.cache = false})
-      : bytes = null,
-        mediaType = null;
-  ContentPart.file(this.bytes, this.mediaType, {this.cache = false}) : text = null;
-
-  Map<String, dynamic> toJson() {
-    final Map<String, dynamic> block;
-    if (text != null) {
-      block = {'type': 'text', 'text': text};
-    } else if (mediaType == 'application/pdf') {
-      block = {
-        'type': 'document',
-        'source': {
-          'type': 'base64',
-          'media_type': 'application/pdf',
-          'data': base64Encode(bytes!),
-        },
-      };
-    } else {
-      block = {
-        'type': 'image',
-        'source': {
-          'type': 'base64',
-          'media_type': mediaType,
-          'data': base64Encode(bytes!),
-        },
-      };
-    }
-    if (cache) block['cache_control'] = {'type': 'ephemeral'};
-    return block;
-  }
-}
-
-class ClaudeClient {
+class ClaudeClient implements AiClient {
   static const _endpoint = 'https://api.anthropic.com/v1/messages';
   static const _apiVersion = '2026-10-21';
 
@@ -86,7 +38,14 @@ class ClaudeClient {
     http.Client? httpClient,
   }) : _http = httpClient ?? http.Client();
 
+  @override
   void close() => _http.close();
+
+  @override
+  String get label => claudeModels[model]?.split(' (').first ?? model;
+
+  @override
+  bool get supportsPdf => true;
 
   bool get _supportsServerFallback =>
       model.startsWith('claude-opus') ||
@@ -96,6 +55,7 @@ class ClaudeClient {
   /// Sends one request and returns the parsed JSON object that matches
   /// [schema] (structured outputs). Retries rate-limit / overload / network
   /// errors with exponential backoff.
+  @override
   Future<Map<String, dynamic>> structured({
     required List<ContentPart> system,
     required List<ContentPart> user,
@@ -104,7 +64,7 @@ class ClaudeClient {
     int maxAttempts = 6,
   }) async {
     if (apiKey.trim().isEmpty) {
-      throw ClaudeException(
+      throw AiException(
           'No Claude API key set. Add one in Settings → AI grading.');
     }
     final body = jsonEncode({
@@ -127,7 +87,7 @@ class ClaudeClient {
       attempt++;
       try {
         return await _send(body);
-      } on ClaudeException catch (e) {
+      } on AiException catch (e) {
         if (!e.retryable || attempt >= maxAttempts) rethrow;
         final wait = Duration(
             milliseconds:
@@ -135,16 +95,16 @@ class ClaudeClient {
         await Future.delayed(wait);
       } on SocketException catch (e) {
         if (attempt >= maxAttempts) {
-          throw ClaudeException('Network error: ${e.message}');
+          throw AiException('Network error: ${e.message}');
         }
         await Future.delayed(Duration(seconds: 2 * attempt));
       } on TimeoutException {
         if (attempt >= maxAttempts) {
-          throw ClaudeException('The request timed out.');
+          throw AiException('The request timed out.');
         }
       } on http.ClientException catch (e) {
         if (attempt >= maxAttempts) {
-          throw ClaudeException('Network error: ${e.message}');
+          throw AiException('Network error: ${e.message}');
         }
         await Future.delayed(Duration(seconds: 2 * attempt));
       }
@@ -178,17 +138,17 @@ class ClaudeClient {
       if (res.statusCode == 401) {
         msg = 'The Claude API key was rejected. Check it in Settings.';
       }
-      throw ClaudeException('Claude API error ${res.statusCode}: $msg',
+      throw AiException('Claude API error ${res.statusCode}: $msg',
           status: res.statusCode, retryable: retryable);
     }
 
     final json = jsonDecode(text) as Map<String, dynamic>;
     final stop = json['stop_reason'];
     if (stop == 'refusal') {
-      throw ClaudeException('The model declined to process this page.');
+      throw AiException('The model declined to process this page.');
     }
     if (stop == 'max_tokens') {
-      throw ClaudeException(
+      throw AiException(
           'The answer was cut off (too long). Try fewer pages per request.',
           retryable: false);
     }
@@ -199,50 +159,9 @@ class ClaudeClient {
     try {
       return Map<String, dynamic>.from(jsonDecode(out.toString()));
     } catch (_) {
-      throw ClaudeException('Could not read the model response as JSON.',
+      throw AiException('Could not read the model response as JSON.',
           retryable: true);
     }
   }
 }
 
-// ---------------------------------------------------------------------------
-// Image helpers
-// ---------------------------------------------------------------------------
-
-String mediaTypeFor(String fileName) {
-  final n = fileName.toLowerCase();
-  if (n.endsWith('.pdf')) return 'application/pdf';
-  if (n.endsWith('.png')) return 'image/png';
-  if (n.endsWith('.webp')) return 'image/webp';
-  if (n.endsWith('.gif')) return 'image/gif';
-  return 'image/jpeg';
-}
-
-/// Shrinks phone photos (often 4000+ px, several MB) to a size the API
-/// accepts while keeping handwriting legible. Runs in a background isolate.
-Future<ContentPart> preparePart(Uint8List bytes, String fileName,
-    {bool cache = false}) async {
-  final type = mediaTypeFor(fileName);
-  if (type == 'application/pdf') return ContentPart.file(bytes, type, cache: cache);
-  final resized = await compute(_resizeForApi, bytes);
-  return ContentPart.file(resized ?? bytes, resized != null ? 'image/jpeg' : type,
-      cache: cache);
-}
-
-Uint8List? _resizeForApi(Uint8List bytes) {
-  const maxEdge = 2000;
-  try {
-    var image = img.decodeImage(bytes);
-    if (image == null) return null;
-    image = img.bakeOrientation(image); // respect EXIF rotation from phones
-    final longest = max(image.width, image.height);
-    if (longest > maxEdge) {
-      image = image.width >= image.height
-          ? img.copyResize(image, width: maxEdge)
-          : img.copyResize(image, height: maxEdge);
-    }
-    return Uint8List.fromList(img.encodeJpg(image, quality: 85));
-  } catch (_) {
-    return null;
-  }
-}

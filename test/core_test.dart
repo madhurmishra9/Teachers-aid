@@ -10,6 +10,7 @@ import 'package:teachers_aid/models/models.dart';
 import 'package:teachers_aid/services/claude_client.dart';
 import 'package:teachers_aid/services/excel_export.dart';
 import 'package:teachers_aid/services/grading_service.dart';
+import 'package:teachers_aid/services/local_model_client.dart';
 import 'package:teachers_aid/services/pdf_export.dart';
 import 'package:teachers_aid/services/store.dart';
 import 'package:teachers_aid/services/sync/lan_sync.dart';
@@ -169,5 +170,127 @@ void main() {
       await lanA.stop();
       await lanB.stop();
     }
+  });
+
+  group('local models', () {
+    final schema = {
+      'type': 'object',
+      'properties': {'marks': {'type': 'number'}},
+      'required': ['marks'],
+      'additionalProperties': false,
+    };
+
+    test('Ollama: images attached to the right message, schema sent as format', () async {
+      late Map<String, dynamic> sent;
+      final c = LocalModelClient(
+        kind: LocalServerKind.ollama,
+        baseUrl: 'localhost:11434/',
+        model: 'qwen2.5vl:7b',
+        httpClient: MockClient((req) async {
+          expect(req.url.toString(), 'http://localhost:11434/api/chat');
+          sent = jsonDecode(req.body);
+          return http.Response(
+              jsonEncode({'message': {'content': '<think>hmm</think>```json\n{"marks": "4"}\n```'}}), 200);
+        }),
+      );
+      final res = await c.structured(
+        system: [ContentPart.text('You are an examiner.')],
+        user: [
+          ContentPart.text('Page 1:'),
+          ContentPart.file(Uint8List.fromList([1, 2, 3]), 'image/jpeg'),
+          ContentPart.text('Page 2:'),
+          ContentPart.file(Uint8List.fromList([4, 5]), 'image/jpeg'),
+          ContentPart.text('Grade it.'),
+        ],
+        schema: schema,
+      );
+      expect(asDouble(res['marks']), 4); // string number tolerated
+      expect(sent['format'], schema);
+      final msgs = sent['messages'] as List;
+      expect(msgs.first['role'], 'system');
+      expect(msgs.first['content'], contains('JSON schema'));
+      expect(msgs[1]['content'], 'Page 1:');
+      expect(msgs[1]['images'], [base64Encode([1, 2, 3])]);
+      expect(msgs[2]['images'], [base64Encode([4, 5])]);
+      expect(msgs[3]['images'], isEmpty);
+    });
+
+    test('OpenAI-compatible: falls back when json_schema is unsupported', () async {
+      var calls = 0;
+      final c = LocalModelClient(
+        kind: LocalServerKind.openai,
+        baseUrl: 'http://localhost:1234/v1',
+        model: 'gemma-3-12b',
+        httpClient: MockClient((req) async {
+          calls++;
+          expect(req.url.path, '/v1/chat/completions');
+          final body = jsonDecode(req.body);
+          if (body['response_format'] != null) return http.Response('unsupported', 400);
+          expect((body['messages'][1]['content'] as List)[1]['image_url']['url'], startsWith('data:image/png;base64,'));
+          return http.Response(jsonEncode({'choices': [{'message': {'content': '{"marks": 3}'}}]}), 200);
+        }),
+      );
+      final res = await c.structured(
+        system: [ContentPart.text('x')],
+        user: [ContentPart.text('a'), ContentPart.file(Uint8List.fromList([9]), 'image/png')],
+        schema: schema,
+      );
+      expect(res['marks'], 3);
+      expect(calls, 2);
+    });
+
+    test('clear errors: PDFs, missing model, server not running', () async {
+      final ok = MockClient((_) async => http.Response('{}', 200));
+      final c = LocalModelClient(kind: LocalServerKind.ollama, baseUrl: '', model: 'm', httpClient: ok);
+      await expectLater(
+          c.structured(system: [], user: [ContentPart.file(Uint8List(1), 'application/pdf')], schema: schema),
+          throwsA(isA<AiException>().having((e) => e.message, 'message', contains('PDF'))));
+
+      final missing = LocalModelClient(
+          kind: LocalServerKind.ollama,
+          baseUrl: '',
+          model: 'llava',
+          httpClient: MockClient((_) async => http.Response('{"error":"model \"llava\" not found"}', 404)));
+      await expectLater(missing.structured(system: [], user: [ContentPart.text('x')], schema: schema),
+          throwsA(isA<AiException>().having((e) => e.message, 'message', contains('ollama pull llava'))));
+
+      final down = LocalModelClient(
+          kind: LocalServerKind.ollama,
+          baseUrl: '',
+          model: 'm',
+          httpClient: MockClient((_) async => throw const SocketException('refused')));
+      await expectLater(down.listModels(),
+          throwsA(isA<AiException>().having((e) => e.message, 'message', contains('Cannot reach'))));
+    });
+
+    test('grading uses the local engine when selected', () async {
+      final store = await _store();
+      store.settings
+        ..aiProvider = 'local'
+        ..localModel = 'qwen2.5vl:7b';
+      final exam = Exam(classId: 'c', subject: 'Maths', title: 'T', rubric: [RubricQuestion(number: '1', maxMarks: 4)]);
+      final page = await store.addMedia(Uint8List.fromList([1]), 'jpg');
+      final script = AnswerScript(examId: exam.id, pageFiles: [page]);
+      final client = LocalModelClient(
+        kind: LocalServerKind.ollama,
+        baseUrl: '',
+        model: 'qwen2.5vl:7b',
+        httpClient: MockClient((req) async => http.Response(
+            jsonEncode({
+              'message': {
+                'content': jsonEncode({
+                  'student_name': 'A', 'roll_number': '1', 'matched_student_id': '',
+                  'questions': [{'number': '1', 'awarded': '3 / 4', 'max_marks': 4, 'student_answer_summary': '',
+                      'reason': 'Minor error', 'page': 1, 'y_position': 0.5}],
+                  'overall_feedback': '', 'needs_review': false, 'review_note': '',
+                })
+              }
+            }),
+            200)),
+      );
+      await GradingService(store).gradeScript(exam, script, client: client);
+      expect(script.total, 3);
+      expect(script.grades.single.reason, 'Minor error');
+    });
   });
 }

@@ -7,6 +7,7 @@ import '../models/models.dart';
 import '../services/paper_generator.dart';
 import '../services/pdf_export.dart';
 import '../services/store.dart';
+import 'ai_engine_widgets.dart';
 import 'common.dart';
 import 'exams_screen.dart';
 import 'shell_actions.dart';
@@ -165,6 +166,8 @@ class _NewPaperScreenState extends State<NewPaperScreen> {
               ),
             ]),
             const SizedBox(height: 24),
+            const Align(alignment: Alignment.centerLeft, child: AiEngineChip()),
+            const SizedBox(height: 8),
             FilledButton.icon(
               style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
               onPressed: generating ? null : () => _generate(store),

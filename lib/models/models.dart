@@ -16,7 +16,8 @@ String newId() {
       '${b.map((e) => e.toRadixString(16).padLeft(2, '0')).join()}';
 }
 
-double _toDouble(dynamic v) => v == null ? 0 : (v as num).toDouble();
+double _toDouble(dynamic v) =>
+    v is num ? v.toDouble() : (v is String ? double.tryParse(v.trim()) ?? 0 : 0);
 
 abstract class Syncable {
   String get id;
@@ -439,10 +440,10 @@ class PaperQuestion {
 
   factory PaperQuestion.fromJson(Map<String, dynamic> j) => PaperQuestion(
         number: '${j['number'] ?? ''}',
-        text: j['text'] ?? '',
-        options: List<String>.from(j['options'] ?? []),
+        text: '${j['text'] ?? ''}',
+        options: [for (final o in (j['options'] as List? ?? [])) '$o'],
         marks: _toDouble(j['marks']),
-        answer: j['answer'] ?? '',
+        answer: '${j['answer'] ?? ''}',
         markingCriteria: j['markingCriteria'] ?? '',
       );
 }

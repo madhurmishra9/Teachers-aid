@@ -29,6 +29,16 @@ class AppSettings {
   bool bluetoothSync;
   String schoolName;
 
+  // AI engine: 'claude' (online) or 'local' (a model on this PC / network).
+  String aiProvider;
+  String localKind; // 'ollama' | 'openai'
+  String localUrl;
+  String localModel;
+  String localApiKey; // only for OpenAI-compatible servers that need one
+  int localConcurrency;
+
+  bool get useLocalAi => aiProvider == 'local';
+
   AppSettings({
     this.apiKey = '',
     this.model = 'claude-opus-5-5',
@@ -39,6 +49,12 @@ class AppSettings {
     this.autoSyncWifi = true,
     this.bluetoothSync = true,
     this.schoolName = '',
+    this.aiProvider = 'claude',
+    this.localKind = 'ollama',
+    this.localUrl = '',
+    this.localModel = '',
+    this.localApiKey = '',
+    this.localConcurrency = 1,
   });
 
   Map<String, dynamic> toJson() => {
@@ -51,6 +67,12 @@ class AppSettings {
         'autoSyncWifi': autoSyncWifi,
         'bluetoothSync': bluetoothSync,
         'schoolName': schoolName,
+        'aiProvider': aiProvider,
+        'localKind': localKind,
+        'localUrl': localUrl,
+        'localModel': localModel,
+        'localApiKey': localApiKey,
+        'localConcurrency': localConcurrency,
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> j) => AppSettings(
@@ -63,6 +85,12 @@ class AppSettings {
         autoSyncWifi: j['autoSyncWifi'] ?? true,
         bluetoothSync: j['bluetoothSync'] ?? true,
         schoolName: j['schoolName'] ?? '',
+        aiProvider: j['aiProvider'] ?? 'claude',
+        localKind: j['localKind'] ?? 'ollama',
+        localUrl: j['localUrl'] ?? '',
+        localModel: j['localModel'] ?? '',
+        localApiKey: j['localApiKey'] ?? '',
+        localConcurrency: (j['localConcurrency'] as num?)?.toInt() ?? 1,
       );
 }
 

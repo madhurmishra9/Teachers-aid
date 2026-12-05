@@ -97,6 +97,28 @@ large stacks of objective papers. Requests use structured JSON output, and the
 marking scheme is cached so a stack of hundreds of sheets only pays full price
 for it once.
 
+### 2b. Or use a local AI model (offline, no API key)
+In **Settings → AI engine** choose **Local model**. The checking and paper
+screens also show an engine chip (cloud / computer icon) to switch between
+online and local at any time.
+
+On Windows (also macOS / Linux):
+1. Install [Ollama](https://ollama.com).
+2. In PowerShell, download a vision model that can read handwriting:
+   `ollama pull qwen2.5vl:7b` (8 GB+ RAM or a GPU) or `ollama pull gemma3:4b` (smaller PCs).
+3. In the app press **Test & list models** and pick the model.
+
+LM Studio, llama.cpp server, Jan, vLLM and other **OpenAI-compatible** servers
+work too: choose "OpenAI-compatible" and enter the server address
+(LM Studio: `http://localhost:1234`). A phone or laptop can use the model on
+another PC by entering that PC's address (e.g. `http://192.168.1.20:11434`;
+start Ollama with `OLLAMA_HOST=0.0.0.0` so it accepts network connections).
+
+Local models are free and work offline, but they are slower and usually less
+accurate on handwriting than Claude, so review marks carefully. They read
+images only: add photos of the pages, not PDF files. One sheet at a time is
+the default; raise it only on a PC with a strong GPU.
+
 ### 3. Link your devices
 Open **Devices** on each device and make the sync code the same. Keep Wi-Fi
 and/or Bluetooth on. Devices appear in the list within a few seconds.
@@ -108,9 +130,16 @@ and/or Bluetooth on. Devices appear in the list within a few seconds.
 - Use "Instructions for checking" for rules like "ignore spelling" or "½ mark off for missing units".
 - Always look at sheets flagged **Needs review**. The AI is an assistant; the teacher has the final say on every mark.
 
+## Contributing
+Changes go through pull requests into `main`. `main` is protected: a pull
+request needs an approving review from the code owner (see
+`.github/CODEOWNERS`) before it can be merged, and force-pushes and deletion
+are blocked.
+
 ## Privacy and security
 - All data is stored on your devices (Settings shows the folder). There is no
-  app server; nothing is uploaded except the pages sent to the Claude API for checking.
+  app server; nothing is uploaded except the pages sent to the Claude API for checking
+  (with a local model, nothing leaves your network).
 - Sync requests are authenticated with an HMAC of the sync code, so devices
   without the code cannot read or change your data. Wi-Fi traffic itself is not
   encrypted, so use a trusted network (school or home Wi-Fi, or a phone hotspot).
@@ -121,14 +150,16 @@ and/or Bluetooth on. Devices appear in the list within a few seconds.
 lib/
   models/models.dart            data model + merge logic
   services/store.dart           local storage and settings
+  services/ai_client.dart       common AI engine interface
   services/claude_client.dart   Claude Messages API (images, PDFs, retries)
+  services/local_model_client.dart  Ollama / OpenAI-compatible local models
   services/grading_service.dart marking scheme, grading, batch grader
   services/paper_generator.dart AI paper setting
   services/excel_export.dart    .xlsx reports
   services/pdf_export.dart      marked copies, printable papers
   services/sync/                Wi-Fi (HTTP + mDNS) and Bluetooth LE sync
   ui/                           screens
-test/core_test.dart             merge, grading, Excel, PDF and Wi-Fi sync tests
+test/core_test.dart             merge, grading, local models, Excel, PDF and Wi-Fi sync tests
 ```
 
 ## Platform notes

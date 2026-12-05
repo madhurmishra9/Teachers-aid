@@ -1,7 +1,7 @@
 // AI question paper setting.
 
 import '../models/models.dart';
-import 'claude_client.dart';
+import 'ai_engine.dart';
 import 'store.dart';
 
 class PaperRequest {
@@ -88,16 +88,16 @@ class PaperGenerator {
   PaperGenerator(this.store);
 
   Future<QuestionPaper> generate(PaperRequest r) async {
-    final client = ClaudeClient(
-      apiKey: store.settings.apiKey,
-      model: store.settings.model,
-      effort: store.settings.effort,
-    );
+    final client = createAiClient(store.settings);
     try {
       final user = <ContentPart>[];
       for (final f in r.syllabusFiles) {
         final file = store.mediaFile(f);
         if (await file.exists()) {
+          if (!client.supportsPdf && mediaTypeFor(f) == 'application/pdf') {
+            throw AiException('The local model cannot read PDF files. Attach photos of the '
+                'syllabus pages instead, or switch to the online model.');
+          }
           user.add(await preparePart(await file.readAsBytes(), f));
         }
       }
@@ -137,11 +137,13 @@ of skills (recall, understanding, application, analysis).'''));
         schema: _paperSchema,
         maxTokens: 32000,
       );
-      final sections = (res['sections'] as List)
+      final sections = (res['sections'] as List? ?? [])
+          .whereType<Map>()
           .map((s) => PaperSection.fromJson({
-                'title': s['title'],
-                'instructions': s['instructions'],
-                'questions': (s['questions'] as List)
+                'title': '${s['title'] ?? ''}',
+                'instructions': '${s['instructions'] ?? ''}',
+                'questions': (s['questions'] as List? ?? [])
+                    .whereType<Map>()
                     .map((q) => {
                           ...Map<String, dynamic>.from(q),
                           'markingCriteria': q['marking_criteria'],
@@ -150,11 +152,11 @@ of skills (recall, understanding, application, analysis).'''));
               }))
           .toList();
       return QuestionPaper(
-        title: res['title'] ?? '${r.subject} test',
+        title: '${res['title'] ?? '${r.subject} test'}',
         subject: r.subject,
         gradeLevel: r.gradeLevel,
-        durationMinutes: (res['duration_minutes'] as num?)?.toInt() ?? r.durationMinutes,
-        generalInstructions: res['general_instructions'] ?? '',
+        durationMinutes: asDouble(res['duration_minutes'], r.durationMinutes.toDouble()).toInt(),
+        generalInstructions: '${res['general_instructions'] ?? ''}',
         sections: sections,
       );
     } finally {
