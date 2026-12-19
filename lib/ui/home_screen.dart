@@ -60,9 +60,12 @@ class HomeScreen extends StatelessWidget {
               color: t.colorScheme.tertiaryContainer,
               child: ListTile(
                 leading: const Icon(Icons.key),
-                title: Text(store.settings.useLocalAi
-                    ? 'Choose a local AI model to enable paper checking and paper setting'
-                    : 'Add a Claude API key (online) or choose a local AI model to enable paper checking and paper setting'),
+                title: Text(switch (store.settings.aiProvider) {
+                  'local' => 'Choose a local AI model to enable paper checking and paper setting',
+                  'openai' => 'Add your OpenAI (ChatGPT) API key to enable paper checking and paper setting',
+                  _ => 'Add a Claude or OpenAI (ChatGPT) API key, or choose a local AI model, to enable '
+                      'paper checking and paper setting',
+                }),
                 subtitle: const Text('Attendance, class lists, Excel reports and sync work without it.'),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => onNavigate(6),

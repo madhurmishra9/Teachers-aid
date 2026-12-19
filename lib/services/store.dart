@@ -29,8 +29,11 @@ class AppSettings {
   bool bluetoothSync;
   String schoolName;
 
-  // AI engine: 'claude' (online) or 'local' (a model on this PC / network).
+  // AI engine: 'claude' (online), 'openai' (online, ChatGPT models) or
+  // 'local' (a model on this PC / network).
   String aiProvider;
+  String openaiApiKey;
+  String openaiModel;
   String localKind; // 'ollama' | 'openai'
   String localUrl;
   String localModel;
@@ -38,6 +41,7 @@ class AppSettings {
   int localConcurrency;
 
   bool get useLocalAi => aiProvider == 'local';
+  bool get useOpenAi => aiProvider == 'openai';
 
   AppSettings({
     this.apiKey = '',
@@ -50,6 +54,8 @@ class AppSettings {
     this.bluetoothSync = true,
     this.schoolName = '',
     this.aiProvider = 'claude',
+    this.openaiApiKey = '',
+    this.openaiModel = 'gpt-6.2-sol',
     this.localKind = 'ollama',
     this.localUrl = '',
     this.localModel = '',
@@ -68,6 +74,8 @@ class AppSettings {
         'bluetoothSync': bluetoothSync,
         'schoolName': schoolName,
         'aiProvider': aiProvider,
+        'openaiApiKey': openaiApiKey,
+        'openaiModel': openaiModel,
         'localKind': localKind,
         'localUrl': localUrl,
         'localModel': localModel,
@@ -86,6 +94,8 @@ class AppSettings {
         bluetoothSync: j['bluetoothSync'] ?? true,
         schoolName: j['schoolName'] ?? '',
         aiProvider: j['aiProvider'] ?? 'claude',
+        openaiApiKey: j['openaiApiKey'] ?? '',
+        openaiModel: j['openaiModel'] ?? 'gpt-6.2-sol',
         localKind: j['localKind'] ?? 'ollama',
         localUrl: j['localUrl'] ?? '',
         localModel: j['localModel'] ?? '',

@@ -85,9 +85,12 @@ flutter build ios --release     # iOS (on a Mac, open ios/Runner.xcworkspace to 
 flutter build linux --release   # Linux: needs libgtk-3-dev, ninja-build, clang, cmake
 ```
 
-### 2. Add a Claude API key (for AI checking and paper setting)
-Create a key at <https://console.anthropic.com> → API keys and paste it in
-**Settings → AI grading** on the device(s) that will check papers. The key
+### 2. Choose an AI engine (for AI checking and paper setting)
+In **Settings → AI engine** pick **Claude**, **ChatGPT** (OpenAI) or **Local**.
+The checking and paper screens also show an engine chip to switch at any time.
+
+**Claude:** create a key at <https://console.anthropic.com> → API keys and
+paste it in **Settings → AI engine** on the device(s) that will check papers. The key
 stays on that device; it is never sent to your other devices.
 Attendance, class lists, Excel export and sync work without a key.
 
@@ -97,10 +100,18 @@ large stacks of objective papers. Requests use structured JSON output, and the
 marking scheme is cached so a stack of hundreds of sheets only pays full price
 for it once.
 
+**ChatGPT (OpenAI):** create a key at <https://platform.openai.com> → API keys
+and add credit under Billing. A ChatGPT Plus / Pro subscription does **not**
+include API use; the API is billed separately per use. Paste the key under
+**ChatGPT** in Settings and press **Test key & list models** to check it and
+see every model your account can use. GPT-6.2 Sol is the default; GPT-6.3
+Astra is the most capable, GPT-6 Luna the cheapest. The app uses OpenAI's
+Responses API with strict structured output, reads photos and PDFs, and asks
+OpenAI not to store the requests (`store: false`). "Checking thoroughness" sets
+the model's reasoning effort, the same as for Claude.
+
 ### 2b. Or use a local AI model (offline, no API key)
-In **Settings → AI engine** choose **Local model**. The checking and paper
-screens also show an engine chip (cloud / computer icon) to switch between
-online and local at any time.
+In **Settings → AI engine** choose **Local**.
 
 On Windows (also macOS / Linux):
 1. Install [Ollama](https://ollama.com).
@@ -115,7 +126,7 @@ another PC by entering that PC's address (e.g. `http://192.168.1.20:11434`;
 start Ollama with `OLLAMA_HOST=0.0.0.0` so it accepts network connections).
 
 Local models are free and work offline, but they are slower and usually less
-accurate on handwriting than Claude, so review marks carefully. They read
+accurate on handwriting than the online models, so review marks carefully. They read
 images only: add photos of the pages, not PDF files. One sheet at a time is
 the default; raise it only on a PC with a strong GPU.
 
@@ -138,7 +149,7 @@ are blocked.
 
 ## Privacy and security
 - All data is stored on your devices (Settings shows the folder). There is no
-  app server; nothing is uploaded except the pages sent to the Claude API for checking
+  app server; nothing is uploaded except the pages sent to the chosen online AI (Claude or OpenAI) for checking
   (with a local model, nothing leaves your network).
 - Sync requests are authenticated with an HMAC of the sync code, so devices
   without the code cannot read or change your data. Wi-Fi traffic itself is not
@@ -152,7 +163,9 @@ lib/
   services/store.dart           local storage and settings
   services/ai_client.dart       common AI engine interface
   services/claude_client.dart   Claude Messages API (images, PDFs, retries)
+  services/openai_client.dart   OpenAI Responses API (ChatGPT models)
   services/local_model_client.dart  Ollama / OpenAI-compatible local models
+  services/ai_engine.dart       picks the engine chosen in Settings
   services/grading_service.dart marking scheme, grading, batch grader
   services/paper_generator.dart AI paper setting
   services/excel_export.dart    .xlsx reports

@@ -1,4 +1,5 @@
-// UI for choosing the AI engine: online Claude or a local model.
+// UI for choosing the AI engine: online Claude, online ChatGPT (OpenAI) or a
+// local model.
 
 import 'dart:io';
 
@@ -8,6 +9,7 @@ import 'package:provider/provider.dart';
 import '../services/ai_engine.dart';
 import '../services/claude_client.dart';
 import '../services/local_model_client.dart';
+import '../services/openai_client.dart';
 import '../services/store.dart';
 import 'common.dart';
 
@@ -28,14 +30,12 @@ class AiEngineChip extends StatelessWidget {
         }
         s.aiProvider = v;
         await store.saveSettings();
-        if (context.mounted && !aiEngineReady(s)) {
-          showSnack(context, v == 'local'
-              ? 'Choose a local model in AI engine settings first.'
-              : 'Add your Claude API key in Settings first.');
-        }
+        if (context.mounted && !aiEngineReady(s)) showSnack(context, aiEngineSetupHint(s));
       },
       itemBuilder: (_) => [
-        CheckedPopupMenuItem(value: 'claude', checked: !s.useLocalAi, child: const Text('Online (Claude)')),
+        CheckedPopupMenuItem(value: 'claude', checked: s.aiProvider == 'claude', child: const Text('Claude (online)')),
+        CheckedPopupMenuItem(
+            value: 'openai', checked: s.useOpenAi, child: const Text('ChatGPT / OpenAI (online)')),
         CheckedPopupMenuItem(
             value: 'local',
             checked: s.useLocalAi,
@@ -62,7 +62,8 @@ class AiEngineSettingsPage extends StatelessWidget {
       );
 }
 
-/// Settings section: online vs local, and the local server / model.
+/// Settings section: Claude, ChatGPT (OpenAI) or local, and each engine's
+/// key / server / model.
 class AiEngineSettings extends StatefulWidget {
   const AiEngineSettings({super.key});
   @override
@@ -76,7 +77,13 @@ class _AiEngineSettingsState extends State<AiEngineSettings> {
       text: store.settings.localUrl.isEmpty ? kind.defaultUrl : store.settings.localUrl);
   late final modelCtrl = TextEditingController(text: store.settings.localModel);
   late final localKeyCtrl = TextEditingController(text: store.settings.localApiKey);
+  late final openaiKeyCtrl = TextEditingController(text: store.settings.openaiApiKey);
   bool showKey = false;
+  bool showOpenAiKey = false;
+  bool checkingOpenAi = false;
+  String? openAiStatus;
+  bool openAiStatusOk = false;
+  List<String> openAiAvailable = [];
   bool checking = false;
   String? status;
   bool statusOk = false;
@@ -112,6 +119,38 @@ class _AiEngineSettingsState extends State<AiEngineSettings> {
     }
   }
 
+  Future<void> _checkOpenAi() async {
+    setState(() {
+      checkingOpenAi = true;
+      openAiStatus = null;
+    });
+    final c = OpenAiClient(apiKey: store.settings.openaiApiKey, model: '');
+    try {
+      final m = await c.listModels();
+      setState(() {
+        openAiAvailable = m;
+        openAiStatusOk = true;
+        openAiStatus = 'Key works · ${m.length} model(s) available to this account.';
+      });
+    } catch (e) {
+      setState(() {
+        openAiStatusOk = false;
+        openAiStatus = '$e';
+      });
+    } finally {
+      c.close();
+      if (mounted) setState(() => checkingOpenAi = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final c in [keyCtrl, urlCtrl, modelCtrl, localKeyCtrl, openaiKeyCtrl]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
   void _save() => store.saveSettings();
 
   @override
@@ -123,8 +162,9 @@ class _AiEngineSettingsState extends State<AiEngineSettings> {
       const SizedBox(height: 8),
       SegmentedButton<String>(
         segments: const [
-          ButtonSegment(value: 'claude', icon: Icon(Icons.cloud_outlined), label: Text('Online (Claude)')),
-          ButtonSegment(value: 'local', icon: Icon(Icons.computer), label: Text('Local model')),
+          ButtonSegment(value: 'claude', icon: Icon(Icons.cloud_outlined), label: Text('Claude')),
+          ButtonSegment(value: 'openai', icon: Icon(Icons.cloud_outlined), label: Text('ChatGPT')),
+          ButtonSegment(value: 'local', icon: Icon(Icons.computer), label: Text('Local')),
         ],
         selected: {s.aiProvider},
         onSelectionChanged: (v) {
@@ -135,16 +175,19 @@ class _AiEngineSettingsState extends State<AiEngineSettings> {
       ),
       const SizedBox(height: 6),
       Text(
-        s.useLocalAi
-            ? 'Papers are checked by a model running on this computer (or another PC on your network). '
-                'Works offline and costs nothing per page, but is slower and usually less accurate on '
-                'handwriting than the online model. Review marks carefully.'
-            : 'Papers are checked by Claude over the internet. Most accurate; needs an API key and '
-                'internet, and each page costs a little.',
+        switch (s.aiProvider) {
+          'local' => 'Papers are checked by a model running on this computer (or another PC on your network). '
+              'Works offline and costs nothing per page, but is slower and usually less accurate on '
+              'handwriting than the online models. Review marks carefully.',
+          'openai' => 'Papers are checked by OpenAI\'s GPT models (the models behind ChatGPT) over the '
+              'internet. Needs an OpenAI API key and internet, and each page costs a little.',
+          _ => 'Papers are checked by Claude over the internet. Needs a Claude API key and internet, '
+              'and each page costs a little.',
+        },
         style: t.textTheme.bodySmall,
       ),
       const SizedBox(height: 16),
-      if (!s.useLocalAi) ...[
+      if (s.aiProvider == 'claude') ...[
         TextField(
           controller: keyCtrl,
           obscureText: !showKey,
@@ -175,6 +218,65 @@ class _AiEngineSettingsState extends State<AiEngineSettings> {
             _save();
           },
         ),
+      ],
+      if (s.useOpenAi) ...[
+        TextField(
+          controller: openaiKeyCtrl,
+          obscureText: !showOpenAiKey,
+          decoration: InputDecoration(
+            labelText: 'OpenAI API key',
+            helperText: 'Create one at platform.openai.com → API keys and add credit under Billing. '
+                'A ChatGPT Plus/Pro subscription does not include API use. The key is stored only on '
+                'this device and is never shared with your other devices.',
+            helperMaxLines: 4,
+            suffixIcon: IconButton(
+              icon: Icon(showOpenAiKey ? Icons.visibility_off : Icons.visibility),
+              onPressed: () => setState(() => showOpenAiKey = !showOpenAiKey),
+            ),
+          ),
+          onChanged: (v) {
+            s.openaiApiKey = v.trim();
+            _save();
+          },
+        ),
+        const SizedBox(height: 16),
+        DropdownButtonFormField<String>(
+          key: ValueKey(openAiAvailable.length),
+          initialValue: s.openaiModel,
+          isExpanded: true,
+          decoration: const InputDecoration(
+            labelText: 'Model',
+            helperText: 'Press "Test key & list models" to see every model your account can use.',
+          ),
+          items: [
+            for (final id in {...openaiModels.keys, ...openAiAvailable, s.openaiModel})
+              DropdownMenuItem(value: id, child: Text(openaiModels[id] ?? id, overflow: TextOverflow.ellipsis)),
+          ],
+          onChanged: (v) {
+            s.openaiModel = v!;
+            _save();
+          },
+        ),
+        const SizedBox(height: 8),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton.icon(
+            onPressed: checkingOpenAi ? null : _checkOpenAi,
+            icon: checkingOpenAi
+                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.key),
+            label: const Text('Test key & list models'),
+          ),
+        ),
+        if (openAiStatus != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(openAiStatus!,
+                style: t.textTheme.bodySmall
+                    ?.copyWith(color: openAiStatusOk ? Colors.green.shade700 : t.colorScheme.error)),
+          ),
+      ],
+      if (!s.useLocalAi) ...[
         const SizedBox(height: 16),
         DropdownButtonFormField<String>(
           initialValue: s.effort,

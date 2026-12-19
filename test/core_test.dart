@@ -10,7 +10,9 @@ import 'package:teachers_aid/models/models.dart';
 import 'package:teachers_aid/services/claude_client.dart';
 import 'package:teachers_aid/services/excel_export.dart';
 import 'package:teachers_aid/services/grading_service.dart';
+import 'package:teachers_aid/services/ai_engine.dart';
 import 'package:teachers_aid/services/local_model_client.dart';
+import 'package:teachers_aid/services/openai_client.dart';
 import 'package:teachers_aid/services/pdf_export.dart';
 import 'package:teachers_aid/services/store.dart';
 import 'package:teachers_aid/services/sync/lan_sync.dart';
@@ -291,6 +293,221 @@ void main() {
       await GradingService(store).gradeScript(exam, script, client: client);
       expect(script.total, 3);
       expect(script.grades.single.reason, 'Minor error');
+    });
+  });
+
+  group('OpenAI (ChatGPT)', () {
+    final schema = {
+      'type': 'object',
+      'properties': {'marks': {'type': 'number'}},
+      'required': ['marks'],
+      'additionalProperties': false,
+    };
+    Map<String, dynamic> reply(Object out) => {
+          'status': 'completed',
+          'output': [
+            {'type': 'reasoning', 'summary': []},
+            {
+              'type': 'message',
+              'role': 'assistant',
+              'content': [
+                {'type': 'output_text', 'text': jsonEncode(out), 'annotations': []},
+              ],
+            },
+          ],
+        };
+
+    test('Responses API request: images, PDFs, schema, effort; parses output', () async {
+      late http.Request sentReq;
+      final c = OpenAiClient(
+        apiKey: 'sk-test',
+        model: 'gpt-6.2-sol',
+        effort: 'high',
+        httpClient: MockClient((req) async {
+          sentReq = req;
+          return http.Response(jsonEncode(reply({'marks': 7})), 200);
+        }),
+      );
+      final r = await c.structured(
+        system: [ContentPart.text('You are an examiner.')],
+        user: [
+          ContentPart.text('Page 1:'),
+          ContentPart.file(Uint8List.fromList([1, 2, 3]), 'image/jpeg'),
+          ContentPart.file(Uint8List.fromList([4, 5]), 'application/pdf'),
+        ],
+        schema: schema,
+      );
+      expect(r['marks'], 7);
+      expect(sentReq.url.toString(), 'https://api.openai.com/v1/responses');
+      expect(sentReq.headers['authorization'], 'Bearer sk-test');
+      final body = jsonDecode(sentReq.body);
+      expect(body['model'], 'gpt-6.2-sol');
+      expect(body['instructions'], 'You are an examiner.');
+      expect(body['reasoning'], {'effort': 'high'});
+      expect(body['store'], false);
+      expect(body['text']['format'], {'type': 'json_schema', 'name': 'result', 'schema': schema, 'strict': true});
+      final content = body['input'][0]['content'] as List;
+      expect(content[0], {'type': 'input_text', 'text': 'Page 1:'});
+      expect(content[1]['type'], 'input_image');
+      expect(content[1]['image_url'], 'data:image/jpeg;base64,${base64Encode([1, 2, 3])}');
+      expect(content[2]['type'], 'input_file');
+      expect(content[2]['file_data'], 'data:application/pdf;base64,${base64Encode([4, 5])}');
+    });
+
+    test('retries without reasoning for models that do not support it', () async {
+      final bodies = <Map<String, dynamic>>[];
+      final c = OpenAiClient(
+        apiKey: 'k',
+        model: 'gpt-4.1',
+        httpClient: MockClient((req) async {
+          final b = jsonDecode(req.body) as Map<String, dynamic>;
+          bodies.add(b);
+          if (b.containsKey('reasoning')) {
+            return http.Response(
+                jsonEncode({
+                  'error': {'message': "Unsupported parameter: 'reasoning.effort' is not supported with this model."}
+                }),
+                400);
+          }
+          return http.Response(jsonEncode(reply({'marks': 1})), 200);
+        }),
+      );
+      final r = await c.structured(system: [], user: [ContentPart.text('x')], schema: schema);
+      expect(r['marks'], 1);
+      expect(bodies.length, 2);
+      expect(bodies.last.containsKey('reasoning'), false);
+    });
+
+    test('clear errors: refusal, cut off, no credit, bad key', () async {
+      Future<Object?> run(http.Response res, {List<int>? calls}) async {
+        final c = OpenAiClient(
+            apiKey: 'k',
+            model: 'm',
+            httpClient: MockClient((_) async {
+              calls?.add(1);
+              return res;
+            }));
+        try {
+          await c.structured(system: [], user: [ContentPart.text('x')], schema: schema);
+          return null;
+        } catch (e) {
+          return e;
+        }
+      }
+
+      final refusal = await run(http.Response(
+          jsonEncode({
+            'status': 'completed',
+            'output': [
+              {
+                'type': 'message',
+                'content': [
+                  {'type': 'refusal', 'refusal': 'cannot help'}
+                ]
+              }
+            ]
+          }),
+          200));
+      expect('$refusal', contains('declined'));
+
+      final cut = await run(http.Response(
+          jsonEncode({
+            'status': 'incomplete',
+            'incomplete_details': {'reason': 'max_output_tokens'},
+            'output': []
+          }),
+          200));
+      expect('$cut', contains('cut off'));
+
+      final calls = <int>[];
+      final quota = await run(
+          http.Response(
+              jsonEncode({
+                'error': {'message': 'You exceeded your current quota', 'code': 'insufficient_quota'}
+              }),
+              429),
+          calls: calls);
+      expect('$quota', contains('no credit'));
+      expect(calls.length, 1, reason: 'out of credit must not be retried');
+
+      final badKey = await run(http.Response('{"error":{"message":"Incorrect API key"}}', 401));
+      expect('$badKey', contains('key was rejected'));
+
+      final noKey = OpenAiClient(apiKey: '', model: 'm');
+      expect(() => noKey.structured(system: [], user: [], schema: schema), throwsA(isA<AiException>()));
+    });
+
+    test('model list keeps only chat / vision models', () async {
+      final c = OpenAiClient(
+        apiKey: 'k',
+        model: '',
+        httpClient: MockClient((req) async {
+          expect(req.url.toString(), 'https://api.openai.com/v1/models');
+          return http.Response(
+              jsonEncode({
+                'data': [
+                  for (final id in [
+                    'gpt-6.2-sol', 'text-embedding-3-large', 'gpt-6-luna', 'whisper-1',
+                    'gpt-realtime', 'gpt-image-2', 'o3', 'tts-1', 'omni-moderation-latest',
+                  ])
+                    {'id': id}
+                ]
+              }),
+              200);
+        }),
+      );
+      expect(await c.listModels(), ['gpt-6-luna', 'gpt-6.2-sol', 'o3']);
+    });
+
+    test('grading uses ChatGPT when selected, with a strict-compatible schema', () async {
+      final store = await _store();
+      store.settings
+        ..aiProvider = 'openai'
+        ..openaiApiKey = 'sk-test';
+      expect(createAiClient(store.settings), isA<OpenAiClient>());
+      expect(aiEngineReady(store.settings), true);
+      expect(aiEngineLabel(store.settings), 'ChatGPT · GPT-6.2 Sol');
+
+      final exam = Exam(classId: 'c', subject: 'Maths', title: 'T', rubric: [RubricQuestion(number: '1', maxMarks: 4)]);
+      final page = await store.addMedia(Uint8List.fromList([1]), 'pdf');
+      final script = AnswerScript(examId: exam.id, pageFiles: [page]);
+      late Map<String, dynamic> sentSchema;
+      final client = OpenAiClient(
+        apiKey: 'sk-test',
+        model: 'gpt-6.2-sol',
+        httpClient: MockClient((req) async {
+          final body = jsonDecode(req.body);
+          sentSchema = Map<String, dynamic>.from(body['text']['format']['schema']);
+          expect((body['input'][0]['content'] as List).any((p) => p['type'] == 'input_file'), true);
+          return http.Response(
+              jsonEncode(reply({
+                'student_name': 'A', 'roll_number': '1', 'matched_student_id': '',
+                'questions': [{'number': '1', 'awarded': 3.5, 'max_marks': 4, 'student_answer_summary': '',
+                    'reason': 'Unit missing', 'page': 1, 'y_position': 0.4}],
+                'overall_feedback': '', 'needs_review': false, 'review_note': '',
+              })),
+              200);
+        }),
+      );
+      await GradingService(store).gradeScript(exam, script, client: client);
+      expect(script.total, 3.5);
+      expect(script.grades.single.reason, 'Unit missing');
+
+      // OpenAI strict mode: every object lists all its properties as required
+      // and forbids extra properties.
+      void checkStrict(Map s) {
+        if (s['type'] == 'object') {
+          final props = Map<String, dynamic>.from(s['properties'] as Map);
+          expect(s['additionalProperties'], false);
+          expect(Set.of(s['required'] as List), Set.of(props.keys));
+          for (final v in props.values) {
+            checkStrict(v as Map);
+          }
+        }
+        if (s['type'] == 'array') checkStrict(s['items'] as Map);
+      }
+
+      checkStrict(sentSchema);
     });
   });
 }

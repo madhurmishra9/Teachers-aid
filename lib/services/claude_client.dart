@@ -65,7 +65,7 @@ class ClaudeClient implements AiClient {
   }) async {
     if (apiKey.trim().isEmpty) {
       throw AiException(
-          'No Claude API key set. Add one in Settings → AI grading.');
+          'No Claude API key set. Add one in Settings → AI engine.');
     }
     final body = jsonEncode({
       'model': model,
