@@ -29,11 +29,15 @@ String signRequest(String syncCode, String deviceId, int ts) => Hmac(
     .convert(utf8.encode('$deviceId|$ts'))
     .toString();
 
+/// Accepts a signature made with the same sync code within the last ten
+/// minutes, so that a recorded request cannot be reused later.
 bool verifySignature(String syncCode, String deviceId, int ts, String sig) {
   final skew = (DateTime.now().millisecondsSinceEpoch - ts).abs();
   if (skew > const Duration(minutes: 10).inMilliseconds) return false;
   final expected = signRequest(syncCode, deviceId, ts);
   if (expected.length != sig.length) return false;
+  // Always compare every character: stopping at the first difference would let
+  // an attacker guess the signature from the response time.
   var diff = 0;
   for (var i = 0; i < expected.length; i++) {
     diff |= expected.codeUnitAt(i) ^ sig.codeUnitAt(i);
@@ -41,6 +45,7 @@ bool verifySignature(String syncCode, String deviceId, int ts, String sig) {
   return diff == 0;
 }
 
+/// Snapshot as compressed JSON, the form in which it is sent.
 List<int> packSnapshot(Snapshot s) => gzip.encode(utf8.encode(s.encode()));
 Snapshot unpackSnapshot(List<int> bytes) =>
     Snapshot.decode(utf8.decode(gzip.decode(bytes)));
@@ -50,8 +55,10 @@ Snapshot unpackSnapshot(List<int> bytes) =>
 bool isSafeMediaName(String name) =>
     RegExp(r'^[a-z0-9\-]+\.[a-z0-9]{1,5}$').hasMatch(name);
 
+/// How a device was found.
 enum PeerTransport { wifi, bluetooth }
 
+/// Another device of the same sync group.
 class Peer {
   final String id; // device id (Wi-Fi) or device tag (Bluetooth)
   String name;
@@ -59,7 +66,7 @@ class Peer {
   String? host;
   int? port;
   DateTime? lastSync;
-  String status;
+  String status; // shown to the teacher
 
   Peer({
     required this.id,

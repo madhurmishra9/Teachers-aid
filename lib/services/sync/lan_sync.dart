@@ -6,7 +6,7 @@
 //
 //   POST /sync          body: gzip(snapshot)  -> reply: gzip(merged snapshot)
 //   GET  /media/<name>  -> photo / PDF bytes
-//   GET  /media-list    -> names of media files this device has
+//   GET  /hello         -> this device's id and name
 //
 // Every request is signed with an HMAC of the sync code, so devices outside
 // the group cannot read or change data.
@@ -23,6 +23,7 @@ import 'package:http/http.dart' as http;
 import '../store.dart';
 import 'sync_common.dart';
 
+/// Finds devices of the same group on the local network and syncs with them.
 class LanSync {
   final AppStore store;
   final void Function(Peer peer) onPeer;
@@ -42,11 +43,13 @@ class LanSync {
   LanSync(this.store,
       {required this.onPeer, required this.onLog, required this.onChanged});
 
+  /// Starts the server and automatic discovery.
   Future<void> start() async {
     if (_server != null) return;
     try {
       _server = await HttpServer.bind(InternetAddress.anyIPv4, syncPreferredPort);
     } catch (_) {
+      // Port in use: take any free one. Discovery announces the real port.
       _server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
     }
     _server!.listen(_handle, onError: (e) => onLog('Server error: $e'));
@@ -54,6 +57,7 @@ class LanSync {
     await _startMdns();
   }
 
+  /// Announces this device and listens for others of the same group.
   Future<void> _startMdns() async {
     try {
       final service = BonsoirService(
@@ -91,6 +95,7 @@ class LanSync {
     }
   }
 
+  /// Reports a discovered device, unless it is this one or another group's.
   void _onResolved(BonsoirService s) {
     final id = s.attributes['id'];
     if (id == null || id == store.deviceId) return;
@@ -113,7 +118,9 @@ class LanSync {
     try {
       await _discovery?.stop();
       await _broadcast?.stop();
-    } catch (_) {}
+    } catch (_) {
+      // Already stopped, or mDNS was never available on this device.
+    }
     _discovery = null;
     _broadcast = null;
     await _server?.close(force: true);
@@ -129,52 +136,15 @@ class LanSync {
   // Server side
   // -------------------------------------------------------------------------
 
+  /// Answers one request from another device.
   Future<void> _handle(HttpRequest req) async {
     final res = req.response;
     try {
-      final from = req.headers.value('x-ta-device') ?? '';
-      final ts = int.tryParse(req.headers.value('x-ta-ts') ?? '') ?? 0;
-      final sig = req.headers.value('x-ta-sig') ?? '';
-      if (!verifySignature(store.settings.syncCode, from, ts, sig)) {
+      if (_isFromGroup(req)) {
+        await _route(req);
+      } else {
         res.statusCode = HttpStatus.forbidden;
         res.write('wrong sync code');
-        await res.close();
-        return;
-      }
-      final path = req.uri.path;
-      if (req.method == 'GET' && path == '/hello') {
-        res.headers.contentType = ContentType.json;
-        res.write(jsonEncode({
-          'id': store.deviceId,
-          'name': store.settings.deviceName,
-          'platform': Platform.operatingSystem,
-        }));
-      } else if (req.method == 'POST' && path == '/sync') {
-        final bytes = await _readAll(req);
-        final remote = unpackSnapshot(bytes);
-        final n = store.mergeRemote(remote);
-        if (n > 0) onLog('Received $n change(s) from ${req.headers.value('x-ta-name') ?? 'a device'}');
-        res.headers.contentType = ContentType.binary;
-        res.add(packSnapshot(store.db));
-        // Pull any photos we are missing from the caller's own server.
-        final callerPort = int.tryParse(req.headers.value('x-ta-port') ?? '');
-        final callerHost = req.connectionInfo?.remoteAddress.address;
-        if (callerPort != null && callerHost != null) {
-          unawaited(Future.delayed(const Duration(milliseconds: 300),
-              () => pullMedia(callerHost, callerPort, from)));
-        }
-        onChanged();
-      } else if (req.method == 'GET' && path.startsWith('/media/')) {
-        final name = path.substring('/media/'.length);
-        final f = store.mediaFile(name);
-        if (!isSafeMediaName(name) || !await f.exists()) {
-          res.statusCode = HttpStatus.notFound;
-        } else {
-          res.headers.contentType = ContentType.binary;
-          await res.addStream(f.openRead());
-        }
-      } else {
-        res.statusCode = HttpStatus.notFound;
       }
     } catch (e) {
       res.statusCode = HttpStatus.internalServerError;
@@ -183,6 +153,73 @@ class LanSync {
     await res.close();
   }
 
+  /// Checks the signature that proves the sender knows our sync code.
+  bool _isFromGroup(HttpRequest req) {
+    final from = req.headers.value('x-ta-device') ?? '';
+    final ts = int.tryParse(req.headers.value('x-ta-ts') ?? '') ?? 0;
+    final sig = req.headers.value('x-ta-sig') ?? '';
+    return verifySignature(store.settings.syncCode, from, ts, sig);
+  }
+
+  Future<void> _route(HttpRequest req) async {
+    final path = req.uri.path;
+    switch (req.method) {
+      case 'GET' when path == '/hello':
+        _sendHello(req.response);
+      case 'POST' when path == '/sync':
+        await _receiveSync(req);
+      case 'GET' when path.startsWith('/media/'):
+        await _sendMedia(req.response, path.substring('/media/'.length));
+      default:
+        req.response.statusCode = HttpStatus.notFound;
+    }
+  }
+
+  /// GET /hello: who we are, for devices connected by address.
+  void _sendHello(HttpResponse res) {
+    res.headers.contentType = ContentType.json;
+    res.write(jsonEncode({
+      'id': store.deviceId,
+      'name': store.settings.deviceName,
+      'platform': Platform.operatingSystem,
+    }));
+  }
+
+  /// POST /sync: merges the caller's data and replies with the merged result.
+  Future<void> _receiveSync(HttpRequest req) async {
+    final changes = store.mergeRemote(unpackSnapshot(await _readAll(req)));
+    if (changes > 0) {
+      onLog('Received $changes change(s) from ${req.headers.value('x-ta-name') ?? 'a device'}');
+    }
+    req.response.headers.contentType = ContentType.binary;
+    req.response.add(packSnapshot(store.db));
+    _pullMediaFromCaller(req);
+    onChanged();
+  }
+
+  /// Fetches the photos we are missing from the caller's own server, shortly
+  /// after this reply has been sent.
+  void _pullMediaFromCaller(HttpRequest req) {
+    final port = int.tryParse(req.headers.value('x-ta-port') ?? '');
+    final host = req.connectionInfo?.remoteAddress.address;
+    if (port == null || host == null) return;
+    final from = req.headers.value('x-ta-device') ?? '';
+    unawaited(Future.delayed(const Duration(milliseconds: 300), () => pullMedia(host, port, from)));
+  }
+
+  /// GET /media/…: one photo or PDF.
+  Future<void> _sendMedia(HttpResponse res, String name) async {
+    // Check the name before touching the disk, so that a request can never
+    // reach files outside the media folder.
+    if (!isSafeMediaName(name) || !await store.hasMedia(name)) {
+      res.statusCode = HttpStatus.notFound;
+      return;
+    }
+    res.headers.contentType = ContentType.binary;
+    await res.addStream(store.mediaFile(name).openRead());
+  }
+
+  /// Reads a request body, refusing more than 200 MB.
   static Future<List<int>> _readAll(Stream<List<int>> s) async {
     final b = BytesBuilder(copy: false);
     await for (final chunk in s) {
@@ -196,6 +233,7 @@ class LanSync {
   // Client side
   // -------------------------------------------------------------------------
 
+  /// Identifies this device and proves that it knows the sync code.
   Map<String, String> _headers() {
     final ts = DateTime.now().millisecondsSinceEpoch;
     return {
@@ -243,23 +281,13 @@ class LanSync {
 
   /// Downloads photos referenced by our records that this device lacks.
   Future<void> pullMedia(String host, int port, String peerId) async {
-    if (_pullingFrom.contains(peerId)) return;
-    _pullingFrom.add(peerId);
+    // Both sides start a pull after a sync; one per device is enough.
+    if (!_pullingFrom.add(peerId)) return;
     var got = 0;
     try {
       for (final name in store.db.referencedFiles()) {
         if (!isSafeMediaName(name) || await store.hasMedia(name)) continue;
-        try {
-          final r = await _client
-              .get(_uri(host, port, '/media/$name'), headers: _headers())
-              .timeout(const Duration(minutes: 2));
-          if (r.statusCode == 200) {
-            final tmp = store.mediaFile('$name.part');
-            await tmp.writeAsBytes(r.bodyBytes, flush: true);
-            await tmp.rename(store.mediaFile(name).path);
-            got++;
-          }
-        } catch (_) {}
+        if (await _download(host, port, name)) got++;
       }
     } finally {
       _pullingFrom.remove(peerId);
@@ -267,6 +295,25 @@ class LanSync {
     if (got > 0) {
       onLog('Copied $got photo(s)');
       onChanged();
+    }
+  }
+
+  /// Copies one file. Returns false if the other device does not have it or
+  /// the connection failed; the next sync tries again.
+  Future<bool> _download(String host, int port, String name) async {
+    try {
+      final r = await _client
+          .get(_uri(host, port, '/media/$name'), headers: _headers())
+          .timeout(const Duration(minutes: 2));
+      if (r.statusCode != 200) return false;
+      // Write to a temporary name first, so that an interrupted copy is never
+      // mistaken for the finished photo.
+      final tmp = store.mediaFile('$name.part');
+      await tmp.writeAsBytes(r.bodyBytes, flush: true);
+      await tmp.rename(store.mediaFile(name).path);
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 

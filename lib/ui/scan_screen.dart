@@ -8,6 +8,7 @@ import '../models/models.dart';
 import '../services/store.dart';
 import 'common.dart';
 
+/// Adds answer sheets to an exam.
 class ScanScreen extends StatefulWidget {
   final String examId;
   const ScanScreen({super.key, required this.examId});
@@ -21,10 +22,17 @@ class _ScanScreenState extends State<ScanScreen> {
   int addedThisSession = 0;
   bool busy = false;
 
+  /// Stores [pages] as the answer sheet of one student.
   void _saveSheet(AppStore store, List<String> pages) {
     if (pages.isEmpty) return;
     store.upsertScript(AnswerScript(examId: widget.examId, pageFiles: List.of(pages)));
     addedThisSession++;
+  }
+
+  /// Saves the photos taken so far, even if pages are missing.
+  void _finishCurrent(AppStore store) {
+    _saveSheet(store, current);
+    current.clear();
   }
 
   /// Camera loop: keeps reopening the camera until the teacher cancels it.
@@ -34,14 +42,12 @@ class _ScanScreenState extends State<ScanScreen> {
       if (name == null) break;
       setState(() {
         current.add(name);
-        if (current.length >= pagesPerStudent) {
-          _saveSheet(store, current);
-          current.clear();
-        }
+        if (current.length >= pagesPerStudent) _finishCurrent(store);
       });
     }
   }
 
+  /// Imports many files at once and splits them into sheets, in order.
   Future<void> _import(AppStore store) async {
     setState(() => busy = true);
     try {
@@ -71,26 +77,7 @@ class _ScanScreenState extends State<ScanScreen> {
         children: [
           Text('Pages per student', style: t.textTheme.titleSmall),
           const SizedBox(height: 8),
-          Row(children: [
-            IconButton.outlined(
-                onPressed: pagesPerStudent > 1 ? () => setState(() => pagesPerStudent--) : null,
-                icon: const Icon(Icons.remove)),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Text('$pagesPerStudent', style: t.textTheme.headlineSmall),
-            ),
-            IconButton.outlined(
-                onPressed: () => setState(() => pagesPerStudent++), icon: const Icon(Icons.add)),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Text(
-                pagesPerStudent == 1
-                    ? 'Every photo is a different student.'
-                    : 'Every $pagesPerStudent photos in a row make one student\'s sheet.',
-                style: t.textTheme.bodySmall,
-              ),
-            ),
-          ]),
+          _pagesPerStudentPicker(t),
           const SizedBox(height: 24),
           if (cameraAvailable) ...[
             FilledButton.icon(
@@ -109,7 +96,7 @@ class _ScanScreenState extends State<ScanScreen> {
             style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(56)),
             onPressed: busy ? null : () => _import(store),
             icon: busy
-                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                ? buttonSpinner
                 : const Icon(Icons.photo_library),
             label: const Text('Import photos / scanned PDFs (select many at once)'),
           ),
@@ -129,21 +116,7 @@ class _ScanScreenState extends State<ScanScreen> {
             ),
           ],
           const SizedBox(height: 24),
-          if (current.isNotEmpty) ...[
-            Text('Current student: ${current.length} of $pagesPerStudent page(s)', style: t.textTheme.titleSmall),
-            const SizedBox(height: 8),
-            Wrap(spacing: 8, children: [
-              for (final p in current) MediaThumb(store: store, name: p, size: 64),
-            ]),
-            const SizedBox(height: 8),
-            FilledButton.tonal(
-              onPressed: () => setState(() {
-                _saveSheet(store, current);
-                current.clear();
-              }),
-              child: const Text('Finish this student now'),
-            ),
-          ],
+          if (current.isNotEmpty) ..._unfinishedSheet(store, t),
           const SizedBox(height: 16),
           Text('Added in this session: $addedThisSession sheet(s) · '
               'total for this exam: ${store.scriptsOf(widget.examId).length}',
@@ -151,8 +124,7 @@ class _ScanScreenState extends State<ScanScreen> {
           const SizedBox(height: 16),
           FilledButton(
             onPressed: () {
-              _saveSheet(store, current);
-              current.clear();
+              _finishCurrent(store);
               Navigator.pop(context);
             },
             child: const Text('Done'),
@@ -161,4 +133,39 @@ class _ScanScreenState extends State<ScanScreen> {
       ),
     );
   }
+
+  Widget _pagesPerStudentPicker(ThemeData t) => Row(children: [
+        IconButton.outlined(
+            onPressed: pagesPerStudent > 1 ? () => setState(() => pagesPerStudent--) : null,
+            icon: const Icon(Icons.remove)),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Text('$pagesPerStudent', style: t.textTheme.headlineSmall),
+        ),
+        IconButton.outlined(
+            onPressed: () => setState(() => pagesPerStudent++), icon: const Icon(Icons.add)),
+        const SizedBox(width: 16),
+        Expanded(
+          child: Text(
+            pagesPerStudent == 1
+                ? 'Every photo is a different student.'
+                : 'Every $pagesPerStudent photos in a row make one student\'s sheet.',
+            style: t.textTheme.bodySmall,
+          ),
+        ),
+      ]);
+
+  /// Pages of a sheet that is not complete yet.
+  List<Widget> _unfinishedSheet(AppStore store, ThemeData t) => [
+        Text('Current student: ${current.length} of $pagesPerStudent page(s)', style: t.textTheme.titleSmall),
+        const SizedBox(height: 8),
+        Wrap(spacing: 8, children: [
+          for (final p in current) MediaThumb(store: store, name: p, size: 64),
+        ]),
+        const SizedBox(height: 8),
+        FilledButton.tonal(
+          onPressed: () => setState(() => _finishCurrent(store)),
+          child: const Text('Finish this student now'),
+        ),
+      ];
 }

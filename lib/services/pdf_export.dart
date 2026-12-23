@@ -12,12 +12,14 @@ import 'package:pdf/widgets.dart' as pw;
 import '../models/models.dart';
 import 'store.dart';
 
+/// A photo made ready for the PDF: upright, resized and JPEG-encoded.
 class _Prepared {
   final Uint8List bytes;
   final int width, height;
   _Prepared(this.bytes, this.width, this.height);
 }
 
+/// Runs in a background isolate. Returns null if [bytes] is not an image.
 _Prepared? _prepare(Uint8List bytes) {
   try {
     var image = img.decodeImage(bytes);
@@ -38,6 +40,7 @@ _Prepared? _prepare(Uint8List bytes) {
 String _fmt(double v) =>
     v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(1);
 
+/// Creates the PDFs that teachers print or hand back to students.
 class PdfExporter {
   final AppStore store;
   PdfExporter(this.store);
@@ -78,102 +81,126 @@ class PdfExporter {
     return doc.save();
   }
 
+  /// Size of a marked page in points: the photo, then a margin for the notes.
+  static const _photoWidth = 560.0;
+  static const _marginWidth = 170.0;
+
+  static pw.TextStyle _boldText([double? size]) => pw.TextStyle(fontSize: size, fontWeight: pw.FontWeight.bold);
+
+  static pw.TextStyle _redText(double size) =>
+      pw.TextStyle(color: _red, fontSize: size, fontWeight: pw.FontWeight.bold);
+
   Future<void> _addScript(pw.Document doc, Exam exam, AnswerScript script) async {
-    final student = store.studentById(script.studentId);
-    final name = student?.name ?? (script.detectedName.isEmpty ? 'Unknown student' : script.detectedName);
-    const pageWidth = 560.0;
-    const margin = 170.0;
-
-    for (var i = 0; i < script.pageFiles.length; i++) {
-      final f = store.mediaFile(script.pageFiles[i]);
-      if (!await f.exists()) continue;
-      final raw = await f.readAsBytes();
-      if (script.pageFiles[i].toLowerCase().endsWith('.pdf')) continue;
-      final p = await compute(_prepare, raw);
-      if (p == null) continue;
-      final height = pageWidth * p.height / p.width;
-      final onPage = script.grades.where((g) => g.page == i + 1).toList()
+    for (final (i, file) in script.pageFiles.indexed) {
+      final photo = await _loadPhoto(file);
+      if (photo == null) continue;
+      final grades = script.grades.where((g) => g.page == i + 1).toList()
         ..sort((a, b) => a.yPosition.compareTo(b.yPosition));
-
-      // Spread notes so they don't overlap.
-      final notes = <pw.Widget>[];
-      var lastBottom = -1.0;
-      for (final g in onPage) {
-        var top = g.yPosition * height;
-        if (top < lastBottom + 4) top = lastBottom + 4;
-        final reason = g.reason.length > 140 ? '${g.reason.substring(0, 137)}…' : g.reason;
-        final estHeight = 16 + (reason.length / 32).ceil() * 9.0;
-        lastBottom = top + estHeight;
-        notes.add(pw.Positioned(
-          left: pageWidth + 6,
-          top: min(top, max(0, height - estHeight)),
-          child: pw.SizedBox(
-            width: margin - 12,
-            child: pw.Column(
-              crossAxisAlignment: pw.CrossAxisAlignment.start,
-              children: [
-                pw.Text('Q${g.number}:  ${_fmt(g.awarded)} / ${_fmt(g.maxMarks)}',
-                    style: pw.TextStyle(color: _red, fontWeight: pw.FontWeight.bold, fontSize: 11)),
-                pw.Text(reason, style: const pw.TextStyle(color: _red, fontSize: 7.5)),
-              ],
-            ),
-          ),
-        ));
-        // Tick / cross mark at the answer itself.
-        notes.add(pw.Positioned(
-          left: pageWidth - 26,
-          top: g.yPosition * height,
-          child: pw.Text(
-            g.awarded >= g.maxMarks ? 'OK' : (g.awarded == 0 ? 'X' : '~'),
-            style: pw.TextStyle(color: _red, fontSize: 14, fontWeight: pw.FontWeight.bold),
-          ),
-        ));
-      }
-
-      doc.addPage(pw.Page(
-        pageFormat: PdfPageFormat(pageWidth + margin, max(height, 200)),
-        margin: pw.EdgeInsets.zero,
-        build: (_) => pw.Stack(children: [
-          pw.Positioned(
-            left: 0,
-            top: 0,
-            child: pw.Image(pw.MemoryImage(p.bytes), width: pageWidth, height: height),
-          ),
-          pw.Positioned(
-            left: pageWidth,
-            top: 0,
-            child: pw.Container(width: 1, height: max(height, 200), color: _red),
-          ),
-          ...notes,
-          if (i == 0)
-            pw.Positioned(
-              right: margin + 10,
-              top: 10,
-              child: pw.Container(
-                padding: const pw.EdgeInsets.all(6),
-                decoration: pw.BoxDecoration(
-                  border: pw.Border.all(color: _red, width: 2),
-                  color: PdfColors.white,
-                ),
-                child: pw.Text('${_fmt(script.total)} / ${_fmt(exam.maxMarks)}',
-                    style: pw.TextStyle(color: _red, fontSize: 20, fontWeight: pw.FontWeight.bold)),
-              ),
-            ),
-        ]),
-      ));
+      final stamp = i == 0 ? _totalStamp(exam, script) : null;
+      doc.addPage(_markedPage(photo, grades, stamp));
     }
+    doc.addPage(_summaryPage(exam, script));
+  }
 
-    // Summary page with all marks and reasons.
-    doc.addPage(pw.MultiPage(
+  /// Null for PDFs, unreadable images and photos not on this device yet.
+  Future<_Prepared?> _loadPhoto(String name) async {
+    final file = store.mediaFile(name);
+    if (name.toLowerCase().endsWith('.pdf') || !await file.exists()) return null;
+    return compute(_prepare, await file.readAsBytes());
+  }
+
+  /// One photographed page with the notes in the margin beside the answers.
+  pw.Page _markedPage(_Prepared photo, List<QuestionGrade> grades, pw.Widget? stamp) {
+    final height = _photoWidth * photo.height / photo.width;
+    final pageHeight = max(height, 200.0);
+    return pw.Page(
+      pageFormat: PdfPageFormat(_photoWidth + _marginWidth, pageHeight),
+      margin: pw.EdgeInsets.zero,
+      build: (_) => pw.Stack(children: [
+        pw.Positioned(
+          left: 0,
+          top: 0,
+          child: pw.Image(pw.MemoryImage(photo.bytes), width: _photoWidth, height: height),
+        ),
+        pw.Positioned(
+          left: _photoWidth,
+          top: 0,
+          child: pw.Container(width: 1, height: pageHeight, color: _red),
+        ),
+        ..._marginNotes(grades, height),
+        ?stamp,
+      ]),
+    );
+  }
+
+  /// Marks and reasons beside each answer, plus a symbol at the answer itself.
+  /// [grades] must be sorted from top to bottom.
+  List<pw.Widget> _marginNotes(List<QuestionGrade> grades, double height) {
+    final notes = <pw.Widget>[];
+    var lastBottom = -1.0;
+    for (final g in grades) {
+      final reason = g.reason.length > 140 ? '${g.reason.substring(0, 137)}…' : g.reason;
+      // Estimated: a 16 pt heading plus 9 pt for every line of 32 characters.
+      final noteHeight = 16 + (reason.length / 32).ceil() * 9.0;
+      // Start beside the answer, or below the previous note if that overlaps.
+      final top = max(g.yPosition * height, lastBottom + 4);
+      lastBottom = top + noteHeight;
+      notes
+        ..add(pw.Positioned(
+          left: _photoWidth + 6,
+          top: min(top, max(0, height - noteHeight)), // stay on the page
+          child: _marginNote(g, reason),
+        ))
+        ..add(pw.Positioned(
+          left: _photoWidth - 26,
+          top: g.yPosition * height,
+          child: pw.Text(_answerSymbol(g), style: _redText(14)),
+        ));
+    }
+    return notes;
+  }
+
+  pw.Widget _marginNote(QuestionGrade g, String reason) => pw.SizedBox(
+        width: _marginWidth - 12,
+        child: pw.Column(
+          crossAxisAlignment: pw.CrossAxisAlignment.start,
+          children: [
+            pw.Text('Q${g.number}:  ${_fmt(g.awarded)} / ${_fmt(g.maxMarks)}', style: _redText(11)),
+            pw.Text(reason, style: const pw.TextStyle(color: _red, fontSize: 7.5)),
+          ],
+        ),
+      );
+
+  /// Full marks, no marks or part marks.
+  static String _answerSymbol(QuestionGrade g) {
+    if (g.awarded >= g.maxMarks) return 'OK';
+    return g.awarded == 0 ? 'X' : '~';
+  }
+
+  /// The boxed total in the top corner of the first page.
+  pw.Widget _totalStamp(Exam exam, AnswerScript script) => pw.Positioned(
+        right: _marginWidth + 10,
+        top: 10,
+        child: pw.Container(
+          padding: const pw.EdgeInsets.all(6),
+          decoration: pw.BoxDecoration(
+            border: pw.Border.all(color: _red, width: 2),
+            color: PdfColors.white,
+          ),
+          child: pw.Text('${_fmt(script.total)} / ${_fmt(exam.maxMarks)}', style: _redText(20)),
+        ),
+      );
+
+  /// Last page: the student, the total and every mark with its reason.
+  pw.Page _summaryPage(Exam exam, AnswerScript script) {
+    final percent = exam.maxMarks == 0 ? '0' : (script.total * 100 / exam.maxMarks).toStringAsFixed(1);
+    return pw.MultiPage(
       pageFormat: PdfPageFormat.a4,
       build: (_) => [
-        pw.Text('${exam.subject} – ${exam.title}',
-            style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold)),
+        pw.Text('${exam.subject} – ${exam.title}', style: _boldText(16)),
         pw.SizedBox(height: 4),
-        pw.Text('Student: $name${student?.rollNo.isNotEmpty == true ? '   Roll: ${student!.rollNo}' : ''}'),
-        pw.Text('Total: ${_fmt(script.total)} / ${_fmt(exam.maxMarks)}  '
-            '(${exam.maxMarks == 0 ? 0 : (script.total * 100 / exam.maxMarks).toStringAsFixed(1)}%)',
-            style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
+        pw.Text('Student: ${_studentLabel(script)}'),
+        pw.Text('Total: ${_fmt(script.total)} / ${_fmt(exam.maxMarks)}  ($percent%)', style: _boldText()),
         pw.SizedBox(height: 10),
         pw.TableHelper.fromTextArray(
           headers: ['Q', 'Marks', 'Reason'],
@@ -183,7 +210,7 @@ class PdfExporter {
             2: const pw.FlexColumnWidth(),
           },
           cellStyle: const pw.TextStyle(fontSize: 9),
-          headerStyle: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold),
+          headerStyle: _boldText(10),
           data: [
             for (final g in script.grades)
               [g.number, '${_fmt(g.awarded)} / ${_fmt(g.maxMarks)}', g.reason],
@@ -191,11 +218,20 @@ class PdfExporter {
         ),
         if (script.overallFeedback.isNotEmpty) ...[
           pw.SizedBox(height: 10),
-          pw.Text('Overall feedback', style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
+          pw.Text('Overall feedback', style: _boldText()),
           pw.Text(script.overallFeedback),
         ],
       ],
-    ));
+    );
+  }
+
+  /// Name and roll number, or the name read from an unmatched sheet.
+  String _studentLabel(AnswerScript script) {
+    final student = store.studentById(script.studentId);
+    if (student == null) {
+      return script.detectedName.isEmpty ? 'Unknown student' : script.detectedName;
+    }
+    return student.rollNo.isEmpty ? student.name : '${student.name}   Roll: ${student.rollNo}';
   }
 
   /// Printable question paper, optionally followed by the answer key.
@@ -204,82 +240,93 @@ class PdfExporter {
     doc.addPage(pw.MultiPage(
       pageFormat: PdfPageFormat.a4,
       margin: const pw.EdgeInsets.all(40),
-      header: (ctx) => ctx.pageNumber == 1
-          ? pw.SizedBox()
-          : pw.Align(
-              alignment: pw.Alignment.centerRight,
-              child: pw.Text('${p.subject} – page ${ctx.pageNumber}',
-                  style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey))),
+      header: (ctx) => _paperRunningHeader(ctx, p),
       build: (_) => [
-        if (store.settings.schoolName.isNotEmpty)
-          pw.Center(
-              child: pw.Text(store.settings.schoolName,
-                  style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold))),
-        pw.Center(
-            child: pw.Text(p.title,
-                style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold))),
-        pw.SizedBox(height: 4),
-        pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
-          pw.Text('Subject: ${p.subject}${p.gradeLevel.isEmpty ? '' : '   Class: ${p.gradeLevel}'}'),
-          pw.Text('Time: ${p.durationMinutes} min    Max. marks: ${_fmt(p.totalMarks)}'),
-        ]),
-        pw.Divider(),
-        pw.Text('Name: ______________________    Roll No: __________'),
-        pw.SizedBox(height: 8),
-        if (p.generalInstructions.isNotEmpty) ...[
-          pw.Text('General instructions', style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-          pw.Text(p.generalInstructions, style: const pw.TextStyle(fontSize: 10)),
-          pw.SizedBox(height: 8),
-        ],
-        for (final s in p.sections) ...[
-          pw.SizedBox(height: 6),
-          pw.Text(s.title, style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
-          if (s.instructions.isNotEmpty)
-            pw.Text(s.instructions,
-                style: pw.TextStyle(fontSize: 9, fontStyle: pw.FontStyle.italic)),
-          pw.SizedBox(height: 4),
-          for (final q in s.questions)
-            pw.Padding(
-              padding: const pw.EdgeInsets.only(bottom: 6),
-              child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-                pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-                  pw.SizedBox(width: 28, child: pw.Text('${q.number}.')),
-                  pw.Expanded(child: pw.Text(q.text)),
-                  pw.SizedBox(width: 8),
-                  pw.Text('[${_fmt(q.marks)}]'),
-                ]),
-                if (q.options.isNotEmpty)
-                  pw.Padding(
-                    padding: const pw.EdgeInsets.only(left: 28, top: 2),
-                    child: pw.Wrap(spacing: 18, runSpacing: 2, children: [
-                      for (var i = 0; i < q.options.length; i++)
-                        pw.Text('(${String.fromCharCode(97 + i)}) ${q.options[i]}'),
-                    ]),
-                  ),
-              ]),
-            ),
-        ],
-        if (withAnswers) ...[
-          pw.NewPage(),
-          pw.Text('Answer key and marking scheme',
-              style: pw.TextStyle(fontSize: 15, fontWeight: pw.FontWeight.bold)),
-          pw.SizedBox(height: 6),
-          for (final s in p.sections)
-            for (final q in s.questions)
-              pw.Padding(
-                padding: const pw.EdgeInsets.only(bottom: 6),
-                child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-                  pw.Text('Q${q.number}  [${_fmt(q.marks)} marks]',
-                      style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-                  pw.Text('Answer: ${q.answer}', style: const pw.TextStyle(fontSize: 10)),
-                  if (q.markingCriteria.isNotEmpty)
-                    pw.Text('Marking: ${q.markingCriteria}',
-                        style: const pw.TextStyle(fontSize: 9, color: PdfColors.grey800)),
-                ]),
-              ),
-        ],
+        ..._paperHeading(p),
+        for (final s in p.sections) ..._paperSection(s),
+        if (withAnswers) ..._answerKey(p),
       ],
     ));
     return doc.save();
   }
+
+  /// Subject and page number, from the second page on.
+  pw.Widget _paperRunningHeader(pw.Context ctx, QuestionPaper p) {
+    if (ctx.pageNumber == 1) return pw.SizedBox();
+    return pw.Align(
+      alignment: pw.Alignment.centerRight,
+      child: pw.Text('${p.subject} – page ${ctx.pageNumber}',
+          style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey)),
+    );
+  }
+
+  /// School, title, time and marks, and the general instructions.
+  List<pw.Widget> _paperHeading(QuestionPaper p) {
+    final school = store.settings.schoolName;
+    return [
+      if (school.isNotEmpty) pw.Center(child: pw.Text(school, style: _boldText(14))),
+      pw.Center(child: pw.Text(p.title, style: _boldText(16))),
+      pw.SizedBox(height: 4),
+      pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
+        pw.Text('Subject: ${p.subject}${p.gradeLevel.isEmpty ? '' : '   Class: ${p.gradeLevel}'}'),
+        pw.Text('Time: ${p.durationMinutes} min    Max. marks: ${_fmt(p.totalMarks)}'),
+      ]),
+      pw.Divider(),
+      pw.Text('Name: ______________________    Roll No: __________'),
+      pw.SizedBox(height: 8),
+      if (p.generalInstructions.isNotEmpty) ...[
+        pw.Text('General instructions', style: _boldText()),
+        pw.Text(p.generalInstructions, style: const pw.TextStyle(fontSize: 10)),
+        pw.SizedBox(height: 8),
+      ],
+    ];
+  }
+
+  List<pw.Widget> _paperSection(PaperSection s) => [
+        pw.SizedBox(height: 6),
+        pw.Text(s.title, style: _boldText(13)),
+        if (s.instructions.isNotEmpty)
+          pw.Text(s.instructions, style: pw.TextStyle(fontSize: 9, fontStyle: pw.FontStyle.italic)),
+        pw.SizedBox(height: 4),
+        for (final q in s.questions) _paperQuestion(q),
+      ];
+
+  pw.Widget _paperQuestion(PaperQuestion q) => pw.Padding(
+        padding: const pw.EdgeInsets.only(bottom: 6),
+        child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+          pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+            pw.SizedBox(width: 28, child: pw.Text('${q.number}.')),
+            pw.Expanded(child: pw.Text(q.text)),
+            pw.SizedBox(width: 8),
+            pw.Text('[${_fmt(q.marks)}]'),
+          ]),
+          if (q.options.isNotEmpty)
+            pw.Padding(
+              padding: const pw.EdgeInsets.only(left: 28, top: 2),
+              child: pw.Wrap(spacing: 18, runSpacing: 2, children: [
+                for (final (i, option) in q.options.indexed) pw.Text('(${optionLetter(i)}) $option'),
+              ]),
+            ),
+        ]),
+      );
+
+  /// Starts on a new page, so the question paper can be printed on its own.
+  List<pw.Widget> _answerKey(QuestionPaper p) => [
+        pw.NewPage(),
+        pw.Text('Answer key and marking scheme', style: _boldText(15)),
+        pw.SizedBox(height: 6),
+        for (final s in p.sections)
+          for (final q in s.questions) _answerKeyEntry(q),
+      ];
+
+  pw.Widget _answerKeyEntry(PaperQuestion q) => pw.Padding(
+        padding: const pw.EdgeInsets.only(bottom: 6),
+        child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+          pw.Text('Q${q.number}  [${_fmt(q.marks)} marks]', style: _boldText()),
+          pw.Text('Answer: ${q.answer}', style: const pw.TextStyle(fontSize: 10)),
+          if (q.markingCriteria.isNotEmpty)
+            pw.Text('Marking: ${q.markingCriteria}',
+                style: const pw.TextStyle(fontSize: 9, color: PdfColors.grey800)),
+        ]),
+      );
 }

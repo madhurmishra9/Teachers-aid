@@ -18,6 +18,7 @@ import 'package:http/http.dart' as http;
 
 import 'ai_client.dart';
 
+/// The two kinds of local server the app can talk to.
 enum LocalServerKind { ollama, openai }
 
 extension LocalServerKindX on LocalServerKind {
@@ -31,6 +32,7 @@ extension LocalServerKindX on LocalServerKind {
       };
 }
 
+/// Offline engine: a model served by this computer or another PC nearby.
 class LocalModelClient implements AiClient {
   final LocalServerKind kind;
   final String baseUrl;
@@ -47,6 +49,7 @@ class LocalModelClient implements AiClient {
   })  : baseUrl = normalizeUrl(baseUrl.isEmpty ? kind.defaultUrl : baseUrl),
         _http = httpClient ?? http.Client();
 
+  /// Accepts addresses typed without "http://" or with a trailing slash.
   static String normalizeUrl(String url) {
     var u = url.trim();
     if (!u.startsWith('http://') && !u.startsWith('https://')) u = 'http://$u';
@@ -80,21 +83,17 @@ class LocalModelClient implements AiClient {
 
   /// Names of the models installed on the server (for the Settings picker).
   Future<List<String>> listModels() async {
+    // Both servers return {"<list>": [{"<name>": "model-name", …}, …]}.
+    final (url, listField, nameField) = kind == LocalServerKind.ollama
+        ? ('$baseUrl/api/tags', 'models', 'name')
+        : ('$_openAiBase/models', 'data', 'id');
     try {
-      if (kind == LocalServerKind.ollama) {
-        final r = await _http
-            .get(Uri.parse('$baseUrl/api/tags'), headers: _headers)
-            .timeout(const Duration(seconds: 10));
-        if (r.statusCode != 200) throw AiException('Server replied ${r.statusCode}: ${r.body}');
-        final models = (jsonDecode(r.body)['models'] as List? ?? []);
-        return [for (final m in models) '${m['name']}']..sort();
-      }
       final r = await _http
-          .get(Uri.parse('$_openAiBase/models'), headers: _headers)
+          .get(Uri.parse(url), headers: _headers)
           .timeout(const Duration(seconds: 10));
       if (r.statusCode != 200) throw AiException('Server replied ${r.statusCode}: ${r.body}');
-      final data = (jsonDecode(r.body)['data'] as List? ?? []);
-      return [for (final m in data) '${m['id']}']..sort();
+      final models = jsonDecode(r.body)[listField] as List? ?? [];
+      return [for (final m in models) '${m[nameField]}']..sort();
     } on SocketException {
       throw _unreachable();
     } on http.ClientException {
@@ -112,38 +111,50 @@ class LocalModelClient implements AiClient {
     int maxTokens = 16000,
     int maxAttempts = 6,
   }) async {
-    if (model.trim().isEmpty) {
-      throw AiException('Choose a local model in Settings → AI engine.');
-    }
-    if ([...system, ...user].any((p) => p.mediaType == 'application/pdf')) {
-      throw AiException('Local models cannot read PDF files. Add photos or images of the '
-          'pages instead, or switch to the online model in Settings.');
-    }
+    _checkSupported([...system, ...user]);
     // Smaller local models follow the format far better when the schema is
     // also spelled out in the prompt.
     final systemText = '${system.map((p) => p.text ?? '').join('\n\n')}\n\n'
         'Reply with ONLY one JSON object (no markdown, no explanations) that '
         'matches this JSON schema exactly:\n${jsonEncode(schema)}';
 
+    // Each attempt can take minutes on a slow PC, so give up after three.
     final attempts = maxAttempts.clamp(1, 3);
     for (var attempt = 1;; attempt++) {
       try {
-        final raw = kind == LocalServerKind.ollama
-            ? await _ollama(systemText, user, schema, maxTokens)
-            : await _openAi(systemText, user, schema, maxTokens);
-        return parseJsonObject(raw);
+        return parseJsonObject(await _ask(systemText, user, schema, maxTokens));
       } on AiException catch (e) {
         if (!e.retryable || attempt >= attempts) rethrow;
-      } on SocketException {
-        throw _unreachable();
-      } on http.ClientException {
-        throw _unreachable();
-      } on TimeoutException {
-        if (attempt >= attempts) {
-          throw AiException('The local model took too long. Try a smaller model, fewer '
-              'pages per sheet, or a computer with a GPU.');
-        }
       }
+    }
+  }
+
+  /// Fails early, with a hint, when the request cannot work.
+  void _checkSupported(List<ContentPart> parts) {
+    if (model.trim().isEmpty) {
+      throw AiException('Choose a local model in Settings → AI engine.');
+    }
+    if (parts.any((p) => p.mediaType == 'application/pdf')) {
+      throw AiException('Local models cannot read PDF files. Add photos or images of the '
+          'pages instead, or switch to the online model in Settings.');
+    }
+  }
+
+  /// Sends the request once and returns the model's raw reply.
+  Future<String> _ask(String systemText, List<ContentPart> user,
+      Map<String, dynamic> schema, int maxTokens) async {
+    final send = kind == LocalServerKind.ollama ? _ollama : _openAi;
+    try {
+      return await send(systemText, user, schema, maxTokens);
+    } on SocketException {
+      throw _unreachable();
+    } on http.ClientException {
+      throw _unreachable();
+    } on TimeoutException {
+      throw AiException(
+          'The local model took too long. Try a smaller model, fewer '
+          'pages per sheet, or a computer with a GPU.',
+          retryable: true);
     }
   }
 
@@ -185,17 +196,7 @@ class LocalModelClient implements AiClient {
 
   Future<String> _openAi(String systemText, List<ContentPart> user,
       Map<String, dynamic> schema, int maxTokens) async {
-    final content = [
-      for (final p in user)
-        if (p.text != null)
-          {'type': 'text', 'text': p.text}
-        else
-          {
-            'type': 'image_url',
-            'image_url': {'url': 'data:${p.mediaType};base64,${base64Encode(p.bytes!)}'},
-          },
-    ];
-    Future<http.Response> send(bool withSchema) => _http
+    Future<http.Response> send({required bool withSchema}) => _http
         .post(Uri.parse('$_openAiBase/chat/completions'),
             headers: _headers,
             body: jsonEncode({
@@ -204,7 +205,7 @@ class LocalModelClient implements AiClient {
               'max_tokens': maxTokens,
               'messages': [
                 {'role': 'system', 'content': systemText},
-                {'role': 'user', 'content': content},
+                {'role': 'user', 'content': user.map(_openAiPart).toList()},
               ],
               if (withSchema)
                 'response_format': {
@@ -214,16 +215,28 @@ class LocalModelClient implements AiClient {
             }))
         .timeout(const Duration(minutes: 30));
 
-    var r = await send(true);
+    var r = await send(withSchema: true);
     // Some servers don't support schema-constrained output; the prompt still
     // describes the format, so retry without it.
-    if (r.statusCode == 400 || r.statusCode == 422) r = await send(false);
-    final body = utf8.decode(r.bodyBytes);
-    if (r.statusCode == 401 || r.statusCode == 403) {
-      throw AiException('The local server rejected the API key (${r.statusCode}).');
+    if (r.statusCode == 400 || r.statusCode == 422) r = await send(withSchema: false);
+    return _openAiAnswer(r.statusCode, utf8.decode(r.bodyBytes));
+  }
+
+  /// One text or image in the chat-completions format.
+  static Map<String, dynamic> _openAiPart(ContentPart p) => p.text != null
+      ? {'type': 'text', 'text': p.text}
+      : {
+          'type': 'image_url',
+          'image_url': {'url': 'data:${p.mediaType};base64,${base64Encode(p.bytes!)}'},
+        };
+
+  /// Checks a chat-completions reply and returns the model's text.
+  static String _openAiAnswer(int status, String body) {
+    if (status == 401 || status == 403) {
+      throw AiException('The local server rejected the API key ($status).');
     }
-    if (r.statusCode != 200) {
-      throw AiException('Local server error ${r.statusCode}: $body', retryable: r.statusCode >= 500);
+    if (status != 200) {
+      throw AiException('Local server error $status: $body', retryable: status >= 500);
     }
     final choices = jsonDecode(body)['choices'] as List? ?? [];
     if (choices.isEmpty) throw AiException('The local server returned no answer.', retryable: true);

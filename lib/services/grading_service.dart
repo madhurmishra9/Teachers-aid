@@ -8,6 +8,7 @@
 //     parallel requests, retries and live progress.
 
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 
@@ -15,6 +16,7 @@ import '../models/models.dart';
 import 'ai_engine.dart';
 import 'store.dart';
 
+/// Reply format for reading a question paper and answer key.
 const _rubricSchema = {
   'type': 'object',
   'properties': {
@@ -45,6 +47,7 @@ const _rubricSchema = {
   'additionalProperties': false,
 };
 
+/// Reply format for checking one answer sheet.
 const _gradeSchema = {
   'type': 'object',
   'properties': {
@@ -92,61 +95,40 @@ const _gradeSchema = {
   'additionalProperties': false,
 };
 
+/// Turns question papers into marking schemes and answer sheets into marks.
 class GradingService {
   final AppStore store;
   GradingService(this.store);
 
   AiClient _client() => createAiClient(store.settings);
 
-  Future<List<ContentPart>> _filesAsParts(List<String> files, [AiClient? client]) async {
-    final parts = <ContentPart>[];
-    for (final f in files) {
-      final file = store.mediaFile(f);
-      if (!await file.exists()) {
-        throw AiException(
-            'File "$f" is not on this device yet. Sync with the device that '
-            'captured it first.');
-      }
-      if (client != null && !client.supportsPdf && mediaTypeFor(f) == 'application/pdf') {
-        throw AiException('"$f" is a PDF. The local model can only read images – add photos '
-            'of the pages instead, or switch to the online model in Settings.');
-      }
-      parts.add(await preparePart(await file.readAsBytes(), f));
+  /// Loads stored photos / PDFs in the form that [client] can read.
+  Future<List<ContentPart>> _filesAsParts(List<String> files, AiClient client) async => [
+        for (final f in files) await _fileAsPart(f, client),
+      ];
+
+  Future<ContentPart> _fileAsPart(String name, AiClient client) async {
+    final file = store.mediaFile(name);
+    if (!await file.exists()) {
+      throw AiException(
+          'File "$name" is not on this device yet. Sync with the device that '
+          'captured it first.');
     }
-    return parts;
+    if (!client.supportsPdf && mediaTypeFor(name) == 'application/pdf') {
+      throw AiException('"$name" is a PDF. The local model can only read images – add photos '
+          'of the pages instead, or switch to the online model in Settings.');
+    }
+    return preparePart(await file.readAsBytes(), name);
   }
 
   /// Reads the question paper and answer key and returns a marking scheme.
   Future<List<RubricQuestion>> buildRubric(Exam exam) async {
     final client = _client();
     try {
-      final user = <ContentPart>[];
-      if (exam.questionPaperFiles.isNotEmpty) {
-        user.add(ContentPart.text('QUESTION PAPER (all pages follow):'));
-        user.addAll(await _filesAsParts(exam.questionPaperFiles, client));
+      final material = await _rubricMaterial(exam, client);
+      if (material.isEmpty) {
+        throw AiException('Add the question paper and/or the answer key first.');
       }
-      if (exam.answerKeyFiles.isNotEmpty) {
-        user.add(ContentPart.text('ANSWER KEY / MARKING SCHEME (all pages follow):'));
-        user.addAll(await _filesAsParts(exam.answerKeyFiles, client));
-      }
-      if (exam.answerKeyText.trim().isNotEmpty) {
-        user.add(ContentPart.text(
-            'ANSWER KEY / NOTES TYPED BY THE TEACHER:\n${exam.answerKeyText}'));
-      }
-      if (user.isEmpty) {
-        throw AiException(
-            'Add the question paper and/or the answer key first.');
-      }
-      user.add(ContentPart.text(
-          'Build the marking scheme for this ${exam.subject} exam '
-          '("${exam.title}"). List every question and sub-question that is '
-          'marked separately, in paper order, with the marks printed on the '
-          'paper. Use the answer key where given; where it is missing, write '
-          'the correct model answer yourself. In marking_criteria explain how '
-          'part marks are earned (key points, steps, keywords, units). If '
-          'there is a choice ("attempt any 4"), say so in notes and in the '
-          'criteria of the affected questions.'));
-
       final res = await client.structured(
         system: [
           ContentPart.text(
@@ -154,27 +136,57 @@ class GradingService {
               'marking scheme that other examiners will follow. Transcribe '
               'question numbers exactly as printed (e.g. "1", "2(a)", "Q5 ii").'),
         ],
-        user: user,
+        user: [
+          ...material,
+          ContentPart.text(
+              'Build the marking scheme for this ${exam.subject} exam '
+              '("${exam.title}"). List every question and sub-question that is '
+              'marked separately, in paper order, with the marks printed on the '
+              'paper. Use the answer key where given; where it is missing, write '
+              'the correct model answer yourself. In marking_criteria explain how '
+              'part marks are earned (key points, steps, keywords, units). If '
+              'there is a choice ("attempt any 4"), say so in notes and in the '
+              'criteria of the affected questions.'),
+        ],
         schema: _rubricSchema,
       );
-      final questions = (res['questions'] as List? ?? []).whereType<Map>().toList();
+      final questions = _questionsIn(res);
       if (questions.isEmpty) {
         throw AiException('No questions were found. Check that the question paper pages are clear.');
       }
-      return questions
-          .map((q) => RubricQuestion(
-                number: '${q['number'] ?? ''}',
-                question: '${q['question'] ?? ''}',
-                maxMarks: asDouble(q['max_marks']),
-                modelAnswer: '${q['model_answer'] ?? ''}',
-                markingCriteria: '${q['marking_criteria'] ?? ''}',
-              ))
-          .toList();
+      return questions.map(_rubricQuestion).toList();
     } finally {
       client.close();
     }
   }
 
+  /// Everything the teacher supplied: question paper, answer key and notes.
+  Future<List<ContentPart>> _rubricMaterial(Exam exam, AiClient client) async => [
+        if (exam.questionPaperFiles.isNotEmpty) ...[
+          ContentPart.text('QUESTION PAPER (all pages follow):'),
+          ...await _filesAsParts(exam.questionPaperFiles, client),
+        ],
+        if (exam.answerKeyFiles.isNotEmpty) ...[
+          ContentPart.text('ANSWER KEY / MARKING SCHEME (all pages follow):'),
+          ...await _filesAsParts(exam.answerKeyFiles, client),
+        ],
+        if (exam.answerKeyText.trim().isNotEmpty)
+          ContentPart.text('ANSWER KEY / NOTES TYPED BY THE TEACHER:\n${exam.answerKeyText}'),
+      ];
+
+  /// The "questions" list of a reply; tolerates a missing or malformed list.
+  static List<Map> _questionsIn(Map<String, dynamic> reply) =>
+      (reply['questions'] as List? ?? []).whereType<Map>().toList();
+
+  static RubricQuestion _rubricQuestion(Map q) => RubricQuestion(
+        number: '${q['number'] ?? ''}',
+        question: '${q['question'] ?? ''}',
+        maxMarks: asDouble(q['max_marks']),
+        modelAnswer: '${q['model_answer'] ?? ''}',
+        markingCriteria: '${q['marking_criteria'] ?? ''}',
+      );
+
+  /// The marking scheme as text for the grading prompt.
   String _rubricText(Exam exam) {
     final b = StringBuffer();
     for (final q in exam.rubric) {
@@ -198,6 +210,8 @@ class GradingService {
         : roster
             .map((s) => '${s.id} | roll: ${s.rollNo.isEmpty ? '-' : s.rollNo} | ${s.name}')
             .join('\n');
+    final instructions = exam.gradingInstructions.trim();
+    final instructionsText = instructions.isEmpty ? '' : '\nTeacher\'s instructions: $instructions\n';
     return [
       ContentPart.text(
         'You are a fair, careful and consistent examiner grading handwritten '
@@ -226,7 +240,7 @@ class GradingService {
         '- Set needs_review to true if any page is unreadable, pages seem '
         'missing, the sheet belongs to a different exam, or you are unsure '
         'about any mark, and explain in review_note.\n'
-        '${exam.gradingInstructions.trim().isEmpty ? '' : '\nTeacher\'s instructions: ${exam.gradingInstructions.trim()}\n'}'
+        '$instructionsText'
         '\nCLASS LIST (id | roll | name):\n$rosterText\n\n'
         'MARKING SCHEME:\n${_rubricText(exam)}',
         cache: true,
@@ -235,123 +249,167 @@ class GradingService {
   }
 
   /// Grades a single answer sheet and stores the result on [script].
-  Future<void> gradeScript(Exam exam, AnswerScript script,
-      {AiClient? client}) async {
-    final own = client == null;
+  ///
+  /// Pass [client] to reuse one connection for many sheets; the caller then
+  /// closes it.
+  Future<void> gradeScript(Exam exam, AnswerScript script, {AiClient? client}) async {
     final c = client ?? _client();
     try {
-      if (exam.rubric.isEmpty) {
-        throw AiException(
-            'This exam has no marking scheme yet. Build it from the question '
-            'paper and answer key first.');
-      }
-      if (script.pageFiles.isEmpty) {
-        throw AiException('This answer sheet has no pages.');
-      }
+      _checkCanGrade(exam, script);
       final roster = store.studentsOf(exam.classId);
-      final user = <ContentPart>[];
-      for (var i = 0; i < script.pageFiles.length; i++) {
-        user.add(ContentPart.text('Answer sheet page ${i + 1}:'));
-        user.addAll(await _filesAsParts([script.pageFiles[i]], c));
-      }
-      user.add(ContentPart.text(
-          'Grade this answer sheet (${script.pageFiles.length} page(s)) '
-          'against the marking scheme.'));
-
-      final res = await c.structured(
+      final reply = await c.structured(
         system: _gradingSystem(exam, roster),
-        user: user,
+        user: await _answerSheetParts(script, c),
         schema: _gradeSchema,
       );
-
-      // Normalise: keep scheme order, clamp marks, fill in anything missing.
-      final returned = (res['questions'] as List? ?? []).whereType<Map>().toList();
-      final byNumber = <String, Map>{};
-      for (final q in returned) {
-        byNumber[_norm('${q['number']}')] = q;
-      }
-      final grades = <QuestionGrade>[];
-      final usedKeys = <String>{};
-      for (var i = 0; i < exam.rubric.length; i++) {
-        final rq = exam.rubric[i];
-        var q = byNumber[_norm(rq.number)];
-        if (q != null) {
-          usedKeys.add(_norm(rq.number));
-        } else if (i < returned.length) {
-          final cand = returned[i];
-          if (!usedKeys.contains(_norm('${cand['number']}'))) q = cand;
-        }
-        final awarded = q == null
-            ? 0.0
-            : asDouble(q['awarded']).clamp(0.0, rq.maxMarks);
-        grades.add(QuestionGrade(
-          number: rq.number,
-          awarded: awarded.toDouble(),
-          maxMarks: rq.maxMarks,
-          reason: q == null
-              ? 'The grader returned no result for this question – please check.'
-              : '${q['reason'] ?? ''}',
-          studentAnswerSummary: '${q?['student_answer_summary'] ?? ''}',
-          page: asDouble(q?['page']).toInt(),
-          yPosition: asDouble(q?['y_position']).clamp(0.0, 1.0),
-        ));
-      }
-
-      script
-        ..grades = grades
-        ..detectedName = '${res['student_name'] ?? ''}'
-        ..detectedRoll = '${res['roll_number'] ?? ''}'
-        ..overallFeedback = '${res['overall_feedback'] ?? ''}'
-        ..error = ''
-        ..teacherEdited = false;
-
-      final matched = '${res['matched_student_id'] ?? ''}';
-      script.studentId ??= roster.any((s) => s.id == matched)
-          ? matched
-          : _matchStudent(roster, script.detectedName, script.detectedRoll);
-      final missing = grades.any((g) => g.reason.startsWith('The grader returned no'));
-      script.status = (res['needs_review'] == true || missing || script.studentId == null)
-          ? ScriptStatus.needsReview
-          : ScriptStatus.graded;
-      if (res['needs_review'] == true && (res['review_note'] ?? '').isNotEmpty) {
-        script.error = 'Review: ${res['review_note']}';
-      } else if (script.studentId == null) {
-        script.error = 'Review: could not match this sheet to a student.';
-      }
+      _applyReply(script, reply, exam, roster);
     } finally {
-      if (own) c.close();
+      if (client == null) c.close();
     }
   }
 
+  static void _checkCanGrade(Exam exam, AnswerScript script) {
+    if (exam.rubric.isEmpty) {
+      throw AiException(
+          'This exam has no marking scheme yet. Build it from the question '
+          'paper and answer key first.');
+    }
+    if (script.pageFiles.isEmpty) {
+      throw AiException('This answer sheet has no pages.');
+    }
+  }
+
+  /// The pages of one student's sheet, each labelled with its page number so
+  /// that the model can say where every answer is.
+  Future<List<ContentPart>> _answerSheetParts(AnswerScript script, AiClient client) async => [
+        for (final (i, file) in script.pageFiles.indexed) ...[
+          ContentPart.text('Answer sheet page ${i + 1}:'),
+          await _fileAsPart(file, client),
+        ],
+        ContentPart.text('Grade this answer sheet (${script.pageFiles.length} page(s)) '
+            'against the marking scheme.'),
+      ];
+
+  /// Copies the model's reply onto [script]: marks, student and status.
+  static void _applyReply(
+      AnswerScript script, Map<String, dynamic> reply, Exam exam, List<Student> roster) {
+    final answers = _pairWithRubric(exam.rubric, _questionsIn(reply));
+    script
+      ..grades = [
+        for (final (i, question) in exam.rubric.indexed) _toGrade(question, answers[i]),
+      ]
+      ..detectedName = '${reply['student_name'] ?? ''}'
+      ..detectedRoll = '${reply['roll_number'] ?? ''}'
+      ..overallFeedback = '${reply['overall_feedback'] ?? ''}'
+      ..teacherEdited = false;
+
+    // Keep a student the teacher (or an earlier check) already assigned.
+    script.studentId ??= _findStudent(roster, script, '${reply['matched_student_id'] ?? ''}');
+
+    final modelUnsure = reply['needs_review'] == true;
+    final unmatched = script.studentId == null;
+    final incomplete = answers.contains(null);
+    script
+      ..status = modelUnsure || unmatched || incomplete ? ScriptStatus.needsReview : ScriptStatus.graded
+      ..error = _reviewMessage(
+          note: modelUnsure ? '${reply['review_note'] ?? ''}' : '', unmatched: unmatched);
+  }
+
+  /// Why the teacher should look at this sheet, or '' if there is no message.
+  static String _reviewMessage({required String note, required bool unmatched}) {
+    if (note.isNotEmpty) return 'Review: $note';
+    if (unmatched) return 'Review: could not match this sheet to a student.';
+    return '';
+  }
+
+  /// Finds the model's answer for every question of the marking scheme, in
+  /// scheme order. Null means that the model returned nothing for it.
+  static List<Map?> _pairWithRubric(List<RubricQuestion> rubric, List<Map> returned) {
+    final byNumber = {for (final q in returned) _norm('${q['number']}'): q};
+    final used = <String>{};
+    final answers = <Map?>[];
+    for (final (i, question) in rubric.indexed) {
+      final key = _norm(question.number);
+      var answer = byNumber[key];
+      if (answer != null) {
+        used.add(key);
+      } else if (i < returned.length && !used.contains(_norm('${returned[i]['number']}'))) {
+        // The number was written differently (e.g. "ii" for "2"): fall back to
+        // the answer at the same position, unless it was already used.
+        answer = returned[i];
+      }
+      answers.add(answer);
+    }
+    return answers;
+  }
+
+  /// Converts one returned answer, keeping the marks within the allowed range.
+  static QuestionGrade _toGrade(RubricQuestion question, Map? answer) {
+    if (answer == null) {
+      return QuestionGrade(
+        number: question.number,
+        awarded: 0,
+        maxMarks: question.maxMarks,
+        reason: 'The grader returned no result for this question – please check.',
+      );
+    }
+    return QuestionGrade(
+      number: question.number,
+      awarded: asDouble(answer['awarded']).clamp(0.0, question.maxMarks).toDouble(),
+      maxMarks: question.maxMarks,
+      reason: '${answer['reason'] ?? ''}',
+      studentAnswerSummary: '${answer['student_answer_summary'] ?? ''}',
+      page: asDouble(answer['page']).toInt(),
+      yPosition: asDouble(answer['y_position']).clamp(0.0, 1.0),
+    );
+  }
+
+  /// Uses the student id chosen by the model if it is real, otherwise matches
+  /// the name and roll number read from the sheet.
+  static String? _findStudent(List<Student> roster, AnswerScript script, String matchedId) =>
+      roster.any((s) => s.id == matchedId)
+          ? matchedId
+          : _matchStudent(roster, script.detectedName, script.detectedRoll);
+
+  /// Makes question numbers comparable: "Q 2 (a)", "2(a)" and "2a" are equal.
   static String _norm(String s) =>
       s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '').replaceFirst(RegExp(r'^q'), '');
 
-  /// Fallback matching by roll number, then by name similarity.
-  static String? _matchStudent(List<Student> roster, String name, String roll) {
-    final r = roll.trim().toLowerCase();
-    if (r.isNotEmpty) {
-      for (final s in roster) {
-        if (s.rollNo.trim().toLowerCase() == r) return s.id;
-      }
+  /// Matches by roll number first, then by the most similar name.
+  static String? _matchStudent(List<Student> roster, String name, String roll) =>
+      _matchByRoll(roster, roll) ?? _matchByName(roster, name);
+
+  static String? _matchByRoll(List<Student> roster, String roll) {
+    final wanted = roll.trim().toLowerCase();
+    if (wanted.isEmpty) return null;
+    for (final s in roster) {
+      if (s.rollNo.trim().toLowerCase() == wanted) return s.id;
     }
-    final n = _nameKey(name);
-    if (n.isEmpty) return null;
+    return null;
+  }
+
+  static String? _matchByName(List<Student> roster, String name) {
+    final wanted = _nameKey(name);
+    if (wanted.isEmpty) return null;
     String? best;
     var bestScore = 0.0;
     for (final s in roster) {
-      final score = _similarity(n, _nameKey(s.name));
+      final score = _similarity(wanted, _nameKey(s.name));
       if (score > bestScore) {
         bestScore = score;
         best = s.id;
       }
     }
+    // Below 80% similarity a wrong match is likelier than a misread letter.
     return bestScore >= 0.8 ? best : null;
   }
 
+  /// Lower-case letters and single spaces only, for comparing names.
   static String _nameKey(String s) =>
       s.toLowerCase().replaceAll(RegExp(r'[^a-z ]'), ' ').split(RegExp(r'\s+'))
           .where((w) => w.isNotEmpty).join(' ');
 
+  /// 1 for equal names, 0 for completely different ones.
   static double _similarity(String a, String b) {
     if (a == b) return 1;
     if (a.isEmpty || b.isEmpty) return 0;
@@ -359,6 +417,8 @@ class GradingService {
     return 1 - d / (a.length > b.length ? a.length : b.length);
   }
 
+  /// Edit distance: how many letters must be added, removed or replaced to
+  /// turn [a] into [b]. Only the previous row of the table is kept.
   static int _levenshtein(String a, String b) {
     var prev = List<int>.generate(b.length + 1, (i) => i);
     for (var i = 1; i <= a.length; i++) {
@@ -391,63 +451,78 @@ class BatchGrader extends ChangeNotifier {
   bool _cancel = false;
   final List<String> log = [];
 
+  /// Checks all waiting and failed sheets of [exam]. With [regradeAll] every
+  /// sheet is checked again, including those edited by the teacher.
   Future<void> run(Exam exam, {bool regradeAll = false}) async {
     if (running) return;
-    final queue = store
-        .scriptsOf(exam.id)
-        .where((s) =>
-            regradeAll ||
-            s.status == ScriptStatus.pending ||
-            s.status == ScriptStatus.failed)
-        .where((s) => !s.teacherEdited || regradeAll)
-        .toList();
-    examId = exam.id;
-    total = queue.length;
+    final sheets = store.scriptsOf(exam.id).where((s) => regradeAll || _isWaiting(s)).toList();
+    _begin(exam.id, sheets.length);
+
+    final client = createAiClient(store.settings);
+    // All workers take sheets from the same queue until it is empty.
+    final queue = Queue.of(sheets);
+    Future<void> worker() async {
+      while (!_cancel && queue.isNotEmpty) {
+        await _gradeOne(exam, queue.removeFirst(), client);
+      }
+    }
+
+    final workers = aiConcurrency(store.settings);
+    await Future.wait(List.generate(workers, (_) => worker()));
+    client.close();
+    _finish(sheets);
+  }
+
+  static bool _isWaiting(AnswerScript s) =>
+      !s.teacherEdited && (s.status == ScriptStatus.pending || s.status == ScriptStatus.failed);
+
+  void _begin(String id, int sheetCount) {
+    examId = id;
+    total = sheetCount;
     done = 0;
     failed = 0;
     running = true;
     _cancel = false;
     log.clear();
     notifyListeners();
+  }
 
-    final client = createAiClient(store.settings);
-    var index = 0;
-    Future<void> worker() async {
-      while (!_cancel) {
-        if (index >= queue.length) return;
-        final script = queue[index++];
-        script.status = ScriptStatus.grading;
-        store.changed();
-        try {
-          await service.gradeScript(exam, script, client: client);
-        } catch (e) {
-          script
-            ..status = ScriptStatus.failed
-            ..error = '$e';
-          failed++;
-          log.add('${script.detectedName.isEmpty ? 'Sheet' : script.detectedName}: $e');
-          // A bad key or missing scheme will fail every sheet – stop early.
-          if (e is AiException && (e.status == 401 || e.status == 403)) {
-            _cancel = true;
-          }
-        }
-        done++;
-        store.upsertScript(script);
-        notifyListeners();
-      }
+  /// Checks one sheet. A failure is recorded on the sheet, so that the rest of
+  /// the stack carries on.
+  Future<void> _gradeOne(Exam exam, AnswerScript script, AiClient client) async {
+    script.status = ScriptStatus.grading;
+    store.changed();
+    try {
+      await service.gradeScript(exam, script, client: client);
+    } catch (e) {
+      _recordFailure(script, e);
     }
+    done++;
+    store.upsertScript(script);
+    notifyListeners();
+  }
 
-    final workers = aiConcurrency(store.settings);
-    await Future.wait(List.generate(workers, (_) => worker()));
-    for (final s in queue.where((s) => s.status == ScriptStatus.grading)) {
+  void _recordFailure(AnswerScript script, Object error) {
+    script
+      ..status = ScriptStatus.failed
+      ..error = '$error';
+    failed++;
+    log.add('${script.detectedName.isEmpty ? 'Sheet' : script.detectedName}: $error');
+    // A rejected API key will fail every sheet – stop early.
+    if (error is AiException && (error.status == 401 || error.status == 403)) _cancel = true;
+  }
+
+  void _finish(List<AnswerScript> sheets) {
+    // Safety net: no sheet may stay stuck in the "checking" state.
+    for (final s in sheets.where((s) => s.status == ScriptStatus.grading)) {
       s.status = ScriptStatus.pending;
     }
-    client.close();
     running = false;
     store.changed();
     notifyListeners();
   }
 
+  /// Stops after the sheets that are being checked right now.
   void cancel() {
     _cancel = true;
     notifyListeners();

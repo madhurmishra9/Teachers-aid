@@ -7,18 +7,24 @@
 import 'dart:convert';
 import 'dart:math';
 
+/// Current time in milliseconds, used for `updatedAt`.
 int nowMs() => DateTime.now().millisecondsSinceEpoch;
 
 final _rand = Random.secure();
+
+/// Unique id. It starts with the creation time, so ids sort by age, and ends
+/// with random digits, so devices never create the same one.
 String newId() {
   final b = List<int>.generate(12, (_) => _rand.nextInt(256));
   return '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-'
       '${b.map((e) => e.toRadixString(16).padLeft(2, '0')).join()}';
 }
 
+/// Lenient number parsing: the AI sometimes sends numbers as text.
 double _toDouble(dynamic v) =>
     v is num ? v.toDouble() : (v is String ? double.tryParse(v.trim()) ?? 0 : 0);
 
+/// A record that can be merged between devices.
 abstract class Syncable {
   String get id;
   int get updatedAt;
@@ -30,11 +36,12 @@ abstract class Syncable {
 // Classes and students
 // ---------------------------------------------------------------------------
 
+/// A class of students.
 class ClassGroup implements Syncable {
   @override
   final String id;
-  String name; // e.g. "Grade 8 - A"
-  String section;
+  String name; // e.g. "Grade 8"
+  String section; // e.g. "A", may be empty
   @override
   int updatedAt;
   @override
@@ -48,6 +55,9 @@ class ClassGroup implements Syncable {
     this.deleted = false,
   })  : id = id ?? newId(),
         updatedAt = updatedAt ?? nowMs();
+
+  /// Name for headings, e.g. "Grade 8 – A".
+  String get label => section.isEmpty ? name : '$name – $section';
 
   @override
   Map<String, dynamic> toJson() => {
@@ -67,6 +77,7 @@ class ClassGroup implements Syncable {
       );
 }
 
+/// A student of one class.
 class Student implements Syncable {
   @override
   final String id;
@@ -115,6 +126,7 @@ class Student implements Syncable {
 enum AttendanceStatus { present, absent, late, excused }
 
 extension AttendanceStatusX on AttendanceStatus {
+  /// One letter for registers and the Excel sheet.
   String get code => switch (this) {
         AttendanceStatus.present => 'P',
         AttendanceStatus.absent => 'A',
@@ -127,10 +139,12 @@ extension AttendanceStatusX on AttendanceStatus {
         AttendanceStatus.late => 'Late',
         AttendanceStatus.excused => 'Excused',
       };
+  /// Late students were there, so they count as present.
   bool get countsAsPresent =>
       this == AttendanceStatus.present || this == AttendanceStatus.late;
 }
 
+/// The attendance register of one class for one day.
 class AttendanceSession implements Syncable {
   @override
   final String id;
@@ -149,7 +163,8 @@ class AttendanceSession implements Syncable {
     Map<String, AttendanceStatus>? marks,
     int? updatedAt,
     this.deleted = false,
-  })  : id = id ?? '$classId@$date',
+  })  : // Same id on every device, so two registers for one day are merged.
+        id = id ?? '$classId@$date',
         marks = marks ?? {},
         updatedAt = updatedAt ?? nowMs();
 
@@ -214,6 +229,7 @@ class RubricQuestion {
       );
 }
 
+/// A test in one subject: its paper, answer key and marking scheme.
 class Exam implements Syncable {
   @override
   final String id;
@@ -328,6 +344,8 @@ class QuestionGrade {
       );
 }
 
+/// Progress of an answer sheet. `needsReview` means that it has marks but the
+/// teacher should look at it, for example because no student matched.
 enum ScriptStatus { pending, grading, graded, needsReview, failed }
 
 /// One student's answer sheet (one or more photographed pages) for an exam.
@@ -371,6 +389,9 @@ class AnswerScript implements Syncable {
   double get total => grades.fold(0.0, (a, g) => a + g.awarded);
   double get maxTotal => grades.fold(0.0, (a, g) => a + g.maxMarks);
 
+  /// Whether the sheet has marks, even if the teacher should still review it.
+  bool get isChecked => status == ScriptStatus.graded || status == ScriptStatus.needsReview;
+
   @override
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -412,6 +433,10 @@ class AnswerScript implements Syncable {
 // Generated question papers
 // ---------------------------------------------------------------------------
 
+/// Letter of a multiple-choice option: 0 -> a, 1 -> b…
+String optionLetter(int index) => String.fromCharCode('a'.codeUnitAt(0) + index);
+
+/// One question of a generated paper, with its answer.
 class PaperQuestion {
   String number;
   String text;
@@ -448,6 +473,7 @@ class PaperQuestion {
       );
 }
 
+/// A part of a question paper, e.g. "Section A".
 class PaperSection {
   String title;
   String instructions;
@@ -472,6 +498,7 @@ class PaperSection {
       );
 }
 
+/// A question paper set with the app.
 class QuestionPaper implements Syncable {
   @override
   final String id;
@@ -535,6 +562,7 @@ class QuestionPaper implements Syncable {
 // Whole database snapshot (what gets saved to disk and exchanged on sync)
 // ---------------------------------------------------------------------------
 
+/// All records by id, including deleted ones.
 class Snapshot {
   final Map<String, ClassGroup> classes;
   final Map<String, Student> students;
@@ -593,26 +621,23 @@ class Snapshot {
 
   /// Merges [other] into this snapshot (last-writer-wins per record).
   /// Returns the number of records that changed locally.
-  int mergeFrom(Snapshot other) {
-    int changed = 0;
-    int m<T extends Syncable>(Map<String, T> mine, Map<String, T> theirs) {
-      int c = 0;
-      theirs.forEach((id, t) {
-        final local = mine[id];
-        if (local == null || t.updatedAt > local.updatedAt) {
-          mine[id] = t;
-          c++;
-        }
-      });
-      return c;
-    }
+  int mergeFrom(Snapshot other) =>
+      _merge(classes, other.classes) +
+      _merge(students, other.students) +
+      _merge(attendance, other.attendance) +
+      _merge(exams, other.exams) +
+      _merge(scripts, other.scripts) +
+      _merge(papers, other.papers);
 
-    changed += m(classes, other.classes);
-    changed += m(students, other.students);
-    changed += m(attendance, other.attendance);
-    changed += m(exams, other.exams);
-    changed += m(scripts, other.scripts);
-    changed += m(papers, other.papers);
+  static int _merge<T extends Syncable>(Map<String, T> mine, Map<String, T> theirs) {
+    var changed = 0;
+    theirs.forEach((id, record) {
+      final local = mine[id];
+      if (local == null || record.updatedAt > local.updatedAt) {
+        mine[id] = record;
+        changed++;
+      }
+    });
     return changed;
   }
 

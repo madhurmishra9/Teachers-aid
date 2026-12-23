@@ -4,6 +4,7 @@ import '../models/models.dart';
 import 'ai_engine.dart';
 import 'store.dart';
 
+/// The teacher's choices for a new question paper.
 class PaperRequest {
   String subject;
   String gradeLevel;
@@ -83,28 +84,63 @@ const _paperSchema = {
   'additionalProperties': false,
 };
 
+/// Sets question papers with the AI.
 class PaperGenerator {
   final AppStore store;
   PaperGenerator(this.store);
 
+  /// Asks the AI for a complete paper with answers and marking criteria.
   Future<QuestionPaper> generate(PaperRequest r) async {
     final client = createAiClient(store.settings);
     try {
-      final user = <ContentPart>[];
-      for (final f in r.syllabusFiles) {
-        final file = store.mediaFile(f);
-        if (await file.exists()) {
-          if (!client.supportsPdf && mediaTypeFor(f) == 'application/pdf') {
-            throw AiException('The local model cannot read PDF files. Attach photos of the '
-                'syllabus pages instead, or switch to the online model.');
-          }
-          user.add(await preparePart(await file.readAsBytes(), f));
-        }
+      final syllabus = await _syllabusPages(r.syllabusFiles, client);
+      final res = await client.structured(
+        system: [
+          ContentPart.text(
+              'You are an expert teacher and paper setter who writes clear, '
+              'unambiguous, syllabus-aligned exam papers with accurate answer '
+              'keys.'),
+        ],
+        user: [
+          if (syllabus.isNotEmpty) ContentPart.text('Reference material / syllabus pages:'),
+          ...syllabus,
+          ContentPart.text(_instructions(r)),
+        ],
+        schema: _paperSchema,
+        maxTokens: 32000,
+      );
+      return QuestionPaper(
+        title: '${res['title'] ?? '${r.subject} test'}',
+        subject: r.subject,
+        gradeLevel: r.gradeLevel,
+        durationMinutes: asDouble(res['duration_minutes'], r.durationMinutes.toDouble()).toInt(),
+        generalInstructions: '${res['general_instructions'] ?? ''}',
+        sections: [
+          for (final s in (res['sections'] as List? ?? []).whereType<Map>()) _section(s),
+        ],
+      );
+    } finally {
+      client.close();
+    }
+  }
+
+  /// Loads the attached syllabus pages, skipping files not on this device.
+  Future<List<ContentPart>> _syllabusPages(List<String> files, AiClient client) async {
+    final pages = <ContentPart>[];
+    for (final name in files) {
+      final file = store.mediaFile(name);
+      if (!await file.exists()) continue;
+      if (!client.supportsPdf && mediaTypeFor(name) == 'application/pdf') {
+        throw AiException('The local model cannot read PDF files. Attach photos of the '
+            'syllabus pages instead, or switch to the online model.');
       }
-      if (user.isNotEmpty) {
-        user.insert(0, ContentPart.text('Reference material / syllabus pages:'));
-      }
-      user.add(ContentPart.text('''
+      pages.add(await preparePart(await file.readAsBytes(), name));
+    }
+    return pages;
+  }
+
+  /// The teacher's choices as instructions for the model.
+  static String _instructions(PaperRequest r) => '''
 Set a question paper.
 Subject: ${r.subject}
 Class / grade: ${r.gradeLevel}
@@ -124,45 +160,17 @@ For MCQs put exactly four choices in "options" (without letter prefixes) and
 the correct choice in "answer"; leave "options" empty for other questions.
 For every question give a complete model answer and marking criteria that
 explain how part marks are awarded. Cover the topics evenly and test a range
-of skills (recall, understanding, application, analysis).'''));
+of skills (recall, understanding, application, analysis).''';
 
-      final res = await client.structured(
-        system: [
-          ContentPart.text(
-              'You are an expert teacher and paper setter who writes clear, '
-              'unambiguous, syllabus-aligned exam papers with accurate answer '
-              'keys.'),
+  static PaperSection _section(Map s) => PaperSection.fromJson({
+        'title': '${s['title'] ?? ''}',
+        'instructions': '${s['instructions'] ?? ''}',
+        'questions': [
+          for (final q in (s['questions'] as List? ?? []).whereType<Map>())
+            // The model answers in snake_case, the app stores camelCase.
+            {...Map<String, dynamic>.from(q), 'markingCriteria': q['marking_criteria']},
         ],
-        user: user,
-        schema: _paperSchema,
-        maxTokens: 32000,
-      );
-      final sections = (res['sections'] as List? ?? [])
-          .whereType<Map>()
-          .map((s) => PaperSection.fromJson({
-                'title': '${s['title'] ?? ''}',
-                'instructions': '${s['instructions'] ?? ''}',
-                'questions': (s['questions'] as List? ?? [])
-                    .whereType<Map>()
-                    .map((q) => {
-                          ...Map<String, dynamic>.from(q),
-                          'markingCriteria': q['marking_criteria'],
-                        })
-                    .toList(),
-              }))
-          .toList();
-      return QuestionPaper(
-        title: '${res['title'] ?? '${r.subject} test'}',
-        subject: r.subject,
-        gradeLevel: r.gradeLevel,
-        durationMinutes: asDouble(res['duration_minutes'], r.durationMinutes.toDouble()).toInt(),
-        generalInstructions: '${res['general_instructions'] ?? ''}',
-        sections: sections,
-      );
-    } finally {
-      client.close();
-    }
-  }
+      });
 
   /// Converts a generated paper into an exam whose marking scheme is already
   /// filled in, so answer sheets can be checked straight away.
@@ -175,13 +183,18 @@ of skills (recall, understanding, application, analysis).'''));
             for (final q in s.questions)
               RubricQuestion(
                 number: q.number,
-                question: q.options.isEmpty
-                    ? q.text
-                    : '${q.text}\nOptions: ${q.options.asMap().entries.map((e) => '(${String.fromCharCode(97 + e.key)}) ${e.value}').join('  ')}',
+                question: _questionText(q),
                 maxMarks: q.marks,
                 modelAnswer: q.answer,
                 markingCriteria: q.markingCriteria,
               ),
         ],
       );
+
+  /// Question text, followed by the choices of a multiple-choice question.
+  static String _questionText(PaperQuestion q) {
+    if (q.options.isEmpty) return q.text;
+    final options = [for (final (i, option) in q.options.indexed) '(${optionLetter(i)}) $option'];
+    return '${q.text}\nOptions: ${options.join('  ')}';
+  }
 }

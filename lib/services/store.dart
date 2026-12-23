@@ -18,6 +18,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
 
+/// Settings of this device. They are never sent to other devices.
 class AppSettings {
   String apiKey;
   String model;
@@ -104,6 +105,7 @@ class AppSettings {
       );
 }
 
+/// Holds all data in memory, saves it to disk and tells the UI about changes.
 class AppStore extends ChangeNotifier {
   late Directory root;
   late Directory mediaDir;
@@ -114,37 +116,49 @@ class AppStore extends ChangeNotifier {
   /// Stable id of this installation, used to tell devices apart during sync.
   String deviceId = '';
 
+  /// Loads data and settings. Tests pass [overrideRoot] to use their own folder.
   Future<void> init({Directory? overrideRoot}) async {
     final base = overrideRoot ?? await _baseDir();
     root = Directory('${base.path}${Platform.pathSeparator}teachers_aid');
     mediaDir = Directory('${root.path}${Platform.pathSeparator}media');
     await mediaDir.create(recursive: true);
 
-    final dataFile = _file('data.json');
-    if (await dataFile.exists()) {
-      try {
-        db = Snapshot.decode(await dataFile.readAsString());
-      } catch (e) {
-        // Keep a copy of the unreadable file instead of silently losing it.
-        await dataFile.copy('${dataFile.path}.corrupt-${nowMs()}');
-      }
+    await _loadData();
+    await _loadSettings();
+    _fillInDefaults();
+    await saveSettings();
+  }
+
+  Future<void> _loadData() async {
+    final file = _file('data.json');
+    if (!await file.exists()) return;
+    try {
+      db = Snapshot.decode(await file.readAsString());
+    } catch (e) {
+      // Keep a copy of the unreadable file instead of silently losing it.
+      await file.copy('${file.path}.corrupt-${nowMs()}');
     }
-    final settingsFile = _file('settings.json');
-    if (await settingsFile.exists()) {
-      try {
-        final j = jsonDecode(await settingsFile.readAsString());
-        settings = AppSettings.fromJson(Map<String, dynamic>.from(j));
-        deviceId = j['deviceId'] ?? '';
-      } catch (_) {}
+  }
+
+  Future<void> _loadSettings() async {
+    final file = _file('settings.json');
+    if (!await file.exists()) return;
+    try {
+      final j = jsonDecode(await file.readAsString());
+      settings = AppSettings.fromJson(Map<String, dynamic>.from(j));
+      deviceId = j['deviceId'] ?? '';
+    } catch (_) {
+      // Unreadable settings: start with the defaults, the data is unaffected.
     }
+  }
+
+  /// Gives a new installation its id, a device name and a random sync code.
+  void _fillInDefaults() {
     if (deviceId.isEmpty) deviceId = newId();
-    if (settings.deviceName.isEmpty) {
-      settings.deviceName = _defaultDeviceName();
-    }
+    if (settings.deviceName.isEmpty) settings.deviceName = _defaultDeviceName();
     if (settings.syncCode.isEmpty) {
       settings.syncCode = (100000 + Random.secure().nextInt(900000)).toString();
     }
-    await saveSettings();
   }
 
   /// Documents folder where available; some Linux desktops have no XDG
@@ -152,26 +166,34 @@ class AppStore extends ChangeNotifier {
   static Future<Directory> _baseDir() async {
     try {
       return await getApplicationDocumentsDirectory();
-    } catch (_) {}
+    } catch (_) {
+      // Try the next candidate.
+    }
     try {
       return await getApplicationSupportDirectory();
-    } catch (_) {}
+    } catch (_) {
+      // Try the next candidate.
+    }
     final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
     if (home != null) return Directory(home);
     return Directory.systemTemp;
   }
 
+  /// The computer's name, or for example "Android device".
   String _defaultDeviceName() {
     try {
       final host = Platform.localHostname;
       if (host.isNotEmpty && host != 'localhost') return host;
-    } catch (_) {}
+    } catch (_) {
+      // Not available on every platform; use the system's name below.
+    }
     return '${Platform.operatingSystem[0].toUpperCase()}'
         '${Platform.operatingSystem.substring(1)} device';
   }
 
   File _file(String name) => File('${root.path}${Platform.pathSeparator}$name');
 
+  /// Where the photo or PDF [name] is stored; it may not exist yet.
   File mediaFile(String name) =>
       File('${mediaDir.path}${Platform.pathSeparator}$name');
 
@@ -188,8 +210,11 @@ class AppStore extends ChangeNotifier {
     _saveTimer = Timer(const Duration(milliseconds: 400), saveNow);
   }
 
+  /// Writes the data to disk without waiting for the timer.
   Future<void> saveNow() async {
     _saveTimer?.cancel();
+    // Write a new file and swap it in, so that a crash or power cut half-way
+    // never leaves a damaged data file.
     final f = _file('data.json');
     final tmp = File('${f.path}.tmp');
     await tmp.writeAsString(db.encode());
@@ -225,6 +250,7 @@ class AppStore extends ChangeNotifier {
       .toList()
     ..sort(_studentOrder);
 
+  /// By roll number (2 before 10), then by name.
   static int _studentOrder(Student a, Student b) {
     final ra = int.tryParse(a.rollNo), rb = int.tryParse(b.rollNo);
     if (ra != null && rb != null && ra != rb) return ra.compareTo(rb);
@@ -237,6 +263,7 @@ class AppStore extends ChangeNotifier {
     return (s == null || s.deleted) ? null : s;
   }
 
+  /// Newest first; all classes when [classId] is null.
   List<Exam> examsOf(String? classId) => db.exams.values
       .where((e) => !e.deleted && (classId == null || e.classId == classId))
       .toList()
@@ -247,6 +274,7 @@ class AppStore extends ChangeNotifier {
     return (e == null || e.deleted) ? null : e;
   }
 
+  /// In the order they were added, because ids start with the creation time.
   List<AnswerScript> scriptsOf(String examId) => db.scripts.values
       .where((s) => !s.deleted && s.examId == examId)
       .toList()
@@ -268,6 +296,7 @@ class AppStore extends ChangeNotifier {
 
   // -------------------------------------------------------------------------
   // Mutations – every write bumps updatedAt so sync picks the newest copy.
+  // Deleting only marks a record, so that the deletion reaches other devices.
   // -------------------------------------------------------------------------
 
   void upsertClass(ClassGroup c) {
@@ -276,6 +305,7 @@ class AppStore extends ChangeNotifier {
     changed();
   }
 
+  /// Also deletes the students of the class.
   void deleteClass(ClassGroup c) {
     c
       ..deleted = true
@@ -313,6 +343,7 @@ class AppStore extends ChangeNotifier {
     changed();
   }
 
+  /// Also deletes the answer sheets of the exam.
   void deleteExam(Exam e) {
     e
       ..deleted = true
@@ -351,7 +382,8 @@ class AppStore extends ChangeNotifier {
     changed();
   }
 
-  /// Merges a snapshot received from another device.
+  /// Merges a snapshot received from another device and returns the number of
+  /// records that changed here.
   int mergeRemote(Snapshot remote) {
     final n = db.mergeFrom(remote);
     if (n > 0) changed();

@@ -27,6 +27,7 @@ const openaiModels = <String, String>{
 
 const defaultOpenAiModel = 'gpt-6.2-sol';
 
+/// Online engine: OpenAI's GPT models, the ones behind ChatGPT.
 class OpenAiClient implements AiClient {
   static const defaultBaseUrl = 'https://api.openai.com/v1';
 
@@ -114,38 +115,29 @@ class OpenAiClient implements AiClient {
       throw AiException('Choose an OpenAI model in Settings → AI engine.');
     }
 
-    var withReasoning = true;
-    String body() => jsonEncode(
-      requestBody(system: system, user: user, schema: schema, maxTokens: maxTokens, withReasoning: withReasoning),
-    );
+    Future<Map<String, dynamic>> ask({required bool withReasoning}) {
+      final body = jsonEncode(requestBody(
+        system: system,
+        user: user,
+        schema: schema,
+        maxTokens: maxTokens,
+        withReasoning: withReasoning,
+      ));
+      return retryRequest(() => _send(body), maxAttempts: maxAttempts);
+    }
 
-    var attempt = 0;
-    while (true) {
-      attempt++;
-      try {
-        return await _send(body());
-      } on AiException catch (e) {
-        // Older or non-reasoning models reject the reasoning settings (or the
-        // chosen effort level); retry once without them.
-        if (withReasoning && e.status == 400 && e.message.toLowerCase().contains('reasoning')) {
-          withReasoning = false;
-          attempt--;
-          continue;
-        }
-        if (!e.retryable || attempt >= maxAttempts) rethrow;
-        final wait = Duration(milliseconds: (1000 * pow(2, attempt - 1)).toInt() + Random().nextInt(750));
-        await Future.delayed(wait);
-      } on SocketException catch (e) {
-        if (attempt >= maxAttempts) throw AiException('Network error: ${e.message}');
-        await Future.delayed(Duration(seconds: 2 * attempt));
-      } on TimeoutException {
-        if (attempt >= maxAttempts) throw AiException('The request timed out.');
-      } on http.ClientException catch (e) {
-        if (attempt >= maxAttempts) throw AiException('Network error: ${e.message}');
-        await Future.delayed(Duration(seconds: 2 * attempt));
-      }
+    try {
+      return await ask(withReasoning: true);
+    } on AiException catch (e) {
+      // Older or non-reasoning models reject the reasoning settings (or the
+      // chosen effort level); ask again without them.
+      if (!_isReasoningRejected(e)) rethrow;
+      return ask(withReasoning: false);
     }
   }
+
+  static bool _isReasoningRejected(AiException e) =>
+      e.status == 400 && e.message.toLowerCase().contains('reasoning');
 
   /// The Responses API request (public for tests).
   Map<String, dynamic> requestBody({
@@ -173,6 +165,7 @@ class OpenAiClient implements AiClient {
     'store': false,
   };
 
+  /// One text, photo or PDF in the Responses API format.
   static Map<String, dynamic> _part(ContentPart p) {
     if (p.text != null) return {'type': 'input_text', 'text': p.text};
     final data = 'data:${p.mediaType};base64,${base64Encode(p.bytes!)}';
@@ -183,6 +176,7 @@ class OpenAiClient implements AiClient {
     return {'type': 'input_image', 'image_url': data, 'detail': 'high'};
   }
 
+  /// Turns an error reply into a message for the teacher.
   AiException _error(int status, String text) {
     String msg = text;
     String code = '';
@@ -190,7 +184,9 @@ class OpenAiClient implements AiClient {
       final err = jsonDecode(text)['error'];
       msg = err['message'] ?? text;
       code = '${err['code'] ?? err['type'] ?? ''}';
-    } catch (_) {}
+    } catch (_) {
+      // Not JSON (e.g. a proxy error page): show the reply as it is.
+    }
     if (status == 401) {
       return AiException('The OpenAI API key was rejected. Check it in Settings.', status: status);
     }
@@ -222,37 +218,44 @@ class OpenAiClient implements AiClient {
 
   /// Extracts the structured JSON from a Responses API reply.
   static Map<String, dynamic> parseResponse(Map<String, dynamic> json) {
-    if (json['status'] == 'incomplete') {
-      final reason = json['incomplete_details']?['reason'];
-      if (reason == 'content_filter') {
-        throw AiException('The model declined to process this page.');
+    _throwIfUnfinished(json);
+    final answer = StringBuffer();
+    for (final part in _messageParts(json)) {
+      if (part['type'] == 'refusal') {
+        throw AiException('The model declined to process this page: ${part['refusal'] ?? ''}'.trim());
       }
-      throw AiException('The answer was cut off (too long). Try fewer pages per request.');
+      if (part['type'] == 'output_text') answer.write(part['text'] ?? '');
     }
-    if (json['status'] == 'failed') {
-      throw AiException(
-        'OpenAI could not complete the request: '
-        '${json['error']?['message'] ?? 'unknown error'}',
-        retryable: true,
-      );
-    }
-    final out = StringBuffer();
-    for (final item in (json['output'] as List? ?? [])) {
-      if (item is! Map || item['type'] != 'message') continue;
-      for (final c in (item['content'] as List? ?? [])) {
-        if (c is! Map) continue;
-        if (c['type'] == 'refusal') {
-          throw AiException('The model declined to process this page: ${c['refusal'] ?? ''}'.trim());
-        }
-        if (c['type'] == 'output_text') out.write(c['text'] ?? '');
-      }
-    }
-    var s = out.toString();
-    if (s.isEmpty && json['output_text'] is String) s = json['output_text'];
+    // Some gateways only fill in the top-level shortcut field.
+    if (answer.isEmpty && json['output_text'] is String) answer.write(json['output_text']);
     try {
-      return Map<String, dynamic>.from(jsonDecode(s));
+      return Map<String, dynamic>.from(jsonDecode('$answer'));
     } catch (_) {
       throw AiException('Could not read the model response as JSON.', retryable: true);
     }
   }
+
+  /// Reports replies that were blocked, cut off or failed on OpenAI's side.
+  static void _throwIfUnfinished(Map<String, dynamic> json) {
+    final reason = (json['incomplete_details'] as Map?)?['reason'];
+    switch (json['status']) {
+      case 'incomplete' when reason == 'content_filter':
+        throw AiException('The model declined to process this page.');
+      case 'incomplete':
+        throw AiException('The answer was cut off (too long). Try fewer pages per request.');
+      case 'failed':
+        throw AiException(
+            'OpenAI could not complete the request: '
+            '${json['error']?['message'] ?? 'unknown error'}',
+            retryable: true);
+    }
+  }
+
+  /// Content parts of the answer. The reply also holds other items, such as
+  /// the model's reasoning, which are skipped.
+  static Iterable<Map> _messageParts(Map<String, dynamic> json) => (json['output'] as List? ?? [])
+      .whereType<Map>()
+      .where((item) => item['type'] == 'message')
+      .expand((item) => item['content'] as List? ?? [])
+      .whereType<Map>();
 }

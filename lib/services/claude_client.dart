@@ -4,8 +4,6 @@
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
-import 'dart:math';
 
 import 'package:http/http.dart' as http;
 import 'ai_client.dart';
@@ -20,8 +18,10 @@ const claudeModels = <String, String>{
   'claude-haiku-5-5': 'Claude Haiku 5.5 (cheapest, simple papers)',
 };
 
+/// How thoroughly the model thinks before it answers.
 const effortLevels = ['low', 'medium', 'high', 'xhigh', 'max'];
 
+/// Online engine: Anthropic's Claude models.
 class ClaudeClient implements AiClient {
   static const _endpoint = 'https://api.anthropic.com/v1/messages';
   static const _apiVersion = '2026-10-21';
@@ -47,6 +47,8 @@ class ClaudeClient implements AiClient {
   @override
   bool get supportsPdf => true;
 
+  /// Whether the API may answer with another Claude model when this one
+  /// declines or is unavailable. Haiku does not offer this.
   bool get _supportsServerFallback =>
       model.startsWith('claude-opus') ||
       model.startsWith('claude-sonnet-5-5') ||
@@ -82,86 +84,58 @@ class ClaudeClient implements AiClient {
       ],
     });
 
-    var attempt = 0;
-    while (true) {
-      attempt++;
-      try {
-        return await _send(body);
-      } on AiException catch (e) {
-        if (!e.retryable || attempt >= maxAttempts) rethrow;
-        final wait = Duration(
-            milliseconds:
-                (1000 * pow(2, attempt - 1)).toInt() + Random().nextInt(750));
-        await Future.delayed(wait);
-      } on SocketException catch (e) {
-        if (attempt >= maxAttempts) {
-          throw AiException('Network error: ${e.message}');
-        }
-        await Future.delayed(Duration(seconds: 2 * attempt));
-      } on TimeoutException {
-        if (attempt >= maxAttempts) {
-          throw AiException('The request timed out.');
-        }
-      } on http.ClientException catch (e) {
-        if (attempt >= maxAttempts) {
-          throw AiException('Network error: ${e.message}');
-        }
-        await Future.delayed(Duration(seconds: 2 * attempt));
-      }
-    }
+    return retryRequest(() => _send(body), maxAttempts: maxAttempts);
   }
+
+  Map<String, String> get _headers => {
+        'content-type': 'application/json',
+        'x-api-key': apiKey.trim(),
+        'anthropic-version': _apiVersion,
+        if (_supportsServerFallback) 'anthropic-beta': 'server-side-fallback-2026-07-01',
+      };
 
   Future<Map<String, dynamic>> _send(String body) async {
     final res = await _http
-        .post(
-          Uri.parse(_endpoint),
-          headers: {
-            'content-type': 'application/json',
-            'x-api-key': apiKey.trim(),
-            'anthropic-version': _apiVersion,
-            if (_supportsServerFallback)
-              'anthropic-beta': 'server-side-fallback-2026-07-01',
-          },
-          body: body,
-        )
+        .post(Uri.parse(_endpoint), headers: _headers, body: body)
         .timeout(const Duration(minutes: 10));
 
     final text = utf8.decode(res.bodyBytes);
-    if (res.statusCode != 200) {
-      String msg = text;
-      try {
-        msg = jsonDecode(text)['error']['message'] ?? text;
-      } catch (_) {}
-      final retryable = res.statusCode == 429 ||
-          res.statusCode == 529 ||
-          res.statusCode >= 500;
-      if (res.statusCode == 401) {
-        msg = 'The Claude API key was rejected. Check it in Settings.';
-      }
-      throw AiException('Claude API error ${res.statusCode}: $msg',
-          status: res.statusCode, retryable: retryable);
-    }
+    if (res.statusCode != 200) throw _error(res.statusCode, text);
+    return _parseReply(jsonDecode(text) as Map<String, dynamic>);
+  }
 
-    final json = jsonDecode(text) as Map<String, dynamic>;
-    final stop = json['stop_reason'];
+  /// Turns an error reply into a message for the teacher.
+  static AiException _error(int status, String text) {
+    var msg = text;
+    try {
+      msg = jsonDecode(text)['error']['message'] ?? text;
+    } catch (_) {
+      // Not JSON (e.g. a proxy error page): show the reply as it is.
+    }
+    if (status == 401) msg = 'The Claude API key was rejected. Check it in Settings.';
+    // 429 = rate limit; 5xx (including 529 "overloaded") = server trouble.
+    final retryable = status == 429 || status >= 500;
+    return AiException('Claude API error $status: $msg', status: status, retryable: retryable);
+  }
+
+  /// Extracts the JSON answer from a successful Messages API reply.
+  static Map<String, dynamic> _parseReply(Map<String, dynamic> reply) {
+    final stop = reply['stop_reason'];
     if (stop == 'refusal') {
       throw AiException('The model declined to process this page.');
     }
     if (stop == 'max_tokens') {
-      throw AiException(
-          'The answer was cut off (too long). Try fewer pages per request.',
-          retryable: false);
+      throw AiException('The answer was cut off (too long). Try fewer pages per request.');
     }
-    final out = StringBuffer();
-    for (final block in (json['content'] as List)) {
-      if (block['type'] == 'text') out.write(block['text']);
-    }
+    // The answer is in the text blocks; the others hold the model's thinking.
+    final answer = [
+      for (final block in reply['content'] as List)
+        if (block['type'] == 'text') block['text'],
+    ].join();
     try {
-      return Map<String, dynamic>.from(jsonDecode(out.toString()));
+      return Map<String, dynamic>.from(jsonDecode(answer));
     } catch (_) {
-      throw AiException('Could not read the model response as JSON.',
-          retryable: true);
+      throw AiException('Could not read the model response as JSON.', retryable: true);
     }
   }
 }
-

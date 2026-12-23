@@ -33,8 +33,9 @@ const _serviceUuid = '6e7a0001-7ea0-4a1d-9c5e-7eac4e125a1d';
 const _rxUuid = '6e7a0002-7ea0-4a1d-9c5e-7eac4e125a1d'; // central -> peripheral
 const _txUuid = '6e7a0003-7ea0-4a1d-9c5e-7eac4e125a1d'; // peripheral -> central
 
+/// Rebuilds a message from the frames described at the top of this file.
 class _Assembler {
-  int expected = -1;
+  int expected = -1; // announced length, or -1 when no message is open
   final BytesBuilder buf = BytesBuilder();
 
   /// Returns the complete message when an end frame arrives.
@@ -48,17 +49,18 @@ class _Assembler {
         buf.add(frame.sublist(1));
       case 0x03:
         final out = buf.takeBytes();
-        if (expected >= 0 && out.length != expected) {
-          expected = -1;
-          throw Exception('Bluetooth transfer incomplete (${out.length}/$expected bytes)');
-        }
+        final announced = expected;
         expected = -1;
+        if (announced >= 0 && out.length != announced) {
+          throw Exception('Bluetooth transfer incomplete (${out.length}/$announced bytes)');
+        }
         return out;
     }
     return null;
   }
 }
 
+/// Splits [data] into frames of at most [chunk] data bytes.
 List<List<int>> _frames(List<int> data, int chunk) {
   final header = ByteData(5)
     ..setUint8(0, 0x01)
@@ -71,6 +73,7 @@ List<List<int>> _frames(List<int> data, int chunk) {
   return out;
 }
 
+/// Finds devices of the same group over Bluetooth and exchanges changes.
 class BleSync {
   final AppStore store;
   final void Function(Peer) onPeer;
@@ -79,15 +82,17 @@ class BleSync {
   bool peripheralActive = false;
   bool centralActive = false;
   final _assemblers = <String, _Assembler>{};
-  final _peripheralMtu = <String, int>{};
+  final _peripheralMtu = <String, int>{}; // packet size per connected device
   final _lastSync = <String, int>{}; // peer tag -> ms of last successful sync
-  final _busy = <String>{};
+  final _busy = <String>{}; // tags of devices being synced right now
   StreamSubscription? _scanSub;
   Timer? _scanTimer;
 
   BleSync(this.store, {required this.onPeer, required this.onLog});
 
   String get _myTag => deviceTag(store.deviceId);
+  /// Advertised name, see [_groupMemberTag]. Kept to 8 characters because
+  /// Bluetooth adverts have very little space.
   String get _advName => 'T${groupTag(store.settings.syncCode).substring(0, 3)}$_myTag';
 
   static bool get _peripheralPlatform =>
@@ -119,10 +124,14 @@ class BleSync {
     await _scanSub?.cancel();
     try {
       if (centralActive) await FlutterBluePlus.stopScan();
-    } catch (_) {}
+    } catch (_) {
+      // Bluetooth was switched off meanwhile.
+    }
     try {
       if (peripheralActive) await bp.BlePeripheral.stopAdvertising();
-    } catch (_) {}
+    } catch (_) {
+      // Bluetooth was switched off meanwhile.
+    }
     centralActive = false;
     peripheralActive = false;
   }
@@ -131,6 +140,7 @@ class BleSync {
   // Peripheral (GATT server)
   // -------------------------------------------------------------------------
 
+  /// Makes this device visible and accepts connections from others.
   Future<void> _startPeripheral() async {
     if (!_peripheralPlatform) return;
     try {
@@ -176,6 +186,7 @@ class BleSync {
     }
   }
 
+  /// Collects frames from a connected device until its message is complete.
   void _onCentralFrame(String deviceId, List<int> frame) {
     final a = _assemblers.putIfAbsent(deviceId, _Assembler.new);
     try {
@@ -186,6 +197,7 @@ class BleSync {
     }
   }
 
+  /// Merges the changes we received and sends ours back.
   Future<void> _answerCentral(String deviceId, Uint8List msg) async {
     final env = jsonDecode(utf8.decode(gzip.decode(msg)));
     final remote = Snapshot.fromJson(Map<String, dynamic>.from(env['data']));
@@ -200,6 +212,7 @@ class BleSync {
     for (final f in _frames(reply, chunk)) {
       await bp.BlePeripheral.updateCharacteristic(
           characteristicId: _txUuid, value: Uint8List.fromList(f), deviceId: deviceId);
+      // Notifications are not acknowledged; a short pause avoids lost packets.
       await Future.delayed(const Duration(milliseconds: 12));
     }
     onLog('Bluetooth: synced with ${env['name'] ?? 'a device'} ($n change(s) received)');
@@ -221,6 +234,7 @@ class BleSync {
     }
   }
 
+  /// Looks for nearby devices for a few seconds; results go to [_onScan].
   Future<void> _scanOnce() async {
     try {
       if (FlutterBluePlus.adapterStateNow != BluetoothAdapterState.on) return;
@@ -238,91 +252,130 @@ class BleSync {
   Future<void> scanNow() => _scanOnce();
 
   void _onScan(List<ScanResult> results) {
-    final myGroup = groupTag(store.settings.syncCode).substring(0, 3);
     for (final r in results) {
-      final name = r.advertisementData.advName;
-      if (name.length != 8 || !name.startsWith('T$myGroup')) continue;
-      final tag = name.substring(4);
-      if (tag == _myTag) continue;
-      final peer = Peer(
+      final tag = _groupMemberTag(r.advertisementData.advName);
+      if (tag == null || tag == _myTag) continue;
+      onPeer(Peer(
         id: tag,
         name: 'Bluetooth device $tag',
         transport: PeerTransport.bluetooth,
         status: 'nearby',
-      );
-      onPeer(peer);
-      // One side connects. If we can't advertise, the other side can't see
-      // us, so we always connect.
-      final shouldConnect = !peripheralActive || _myTag.compareTo(tag) < 0;
-      final recent = DateTime.now().millisecondsSinceEpoch - (_lastSync[tag] ?? 0) <
-          const Duration(minutes: 3).inMilliseconds;
-      if (shouldConnect && !recent && !_busy.contains(tag)) {
-        unawaited(syncWithDevice(r.device, tag).catchError((e) {
-          onLog('Bluetooth sync with $tag failed: $e');
-          return 0;
-        }));
-      }
+      ));
+      if (!_shouldConnect(tag)) continue;
+      unawaited(syncWithDevice(r.device, tag).catchError((e) {
+        onLog('Bluetooth sync with $tag failed: $e');
+        return 0;
+      }));
     }
   }
 
+  /// Reads the device tag from an advertised name such as "Tabc1234": "T",
+  /// three characters of the group tag, then the device tag. Returns null for
+  /// other devices and other groups.
+  String? _groupMemberTag(String name) {
+    final myGroup = groupTag(store.settings.syncCode).substring(0, 3);
+    return name.length == 8 && name.startsWith('T$myGroup') ? name.substring(4) : null;
+  }
+
+  bool _shouldConnect(String tag) {
+    // Only one side connects. If we can't advertise, the other side can't see
+    // us, so we always connect.
+    final ourTurn = !peripheralActive || _myTag.compareTo(tag) < 0;
+    final sinceLastSync = DateTime.now().millisecondsSinceEpoch - (_lastSync[tag] ?? 0);
+    final recent = sinceLastSync < const Duration(minutes: 3).inMilliseconds;
+    return ourTurn && !recent && !_busy.contains(tag);
+  }
+
+  /// Connects to a nearby device, exchanges changes both ways and returns the
+  /// number of changes received.
   Future<int> syncWithDevice(BluetoothDevice device, String tag) async {
     _busy.add(tag);
     try {
-      await device.connect(license: License.nonprofit, timeout: const Duration(seconds: 20));
-      if (Platform.isAndroid) {
-        try {
-          await device.requestMtu(512);
-        } catch (_) {}
-      }
-      final services = await device.discoverServices();
-      final svc = services.firstWhere((s) => s.uuid == Guid(_serviceUuid));
-      final rx = svc.characteristics.firstWhere((c) => c.uuid == Guid(_rxUuid));
-      final tx = svc.characteristics.firstWhere((c) => c.uuid == Guid(_txUuid));
-
-      final done = Completer<Uint8List>();
-      final asm = _Assembler();
-      final sub = tx.onValueReceived.listen((v) {
-        try {
-          final m = asm.add(v);
-          if (m != null && !done.isCompleted) done.complete(m);
-        } catch (e) {
-          if (!done.isCompleted) done.completeError(e);
-        }
-      });
-      device.cancelWhenDisconnected(sub);
+      await _connect(device);
+      final (:rx, :tx) = await _findCharacteristics(device);
+      final reply = _collectReply(device, tx);
       await tx.setNotifyValue(true);
 
-      final since = _lastSync[tag] ?? 0;
-      final payload = gzip.encode(utf8.encode(jsonEncode({
-        'name': store.settings.deviceName,
-        'tag': _myTag,
-        // Allow for clock differences between devices.
-        'since': since == 0 ? 0 : since - const Duration(days: 1).inMilliseconds,
-        'data': store.db
-            .changedSince(since == 0 ? 0 : since - const Duration(days: 1).inMilliseconds)
-            .toJson(),
-      })));
+      // Every packet loses 3 bytes to Bluetooth and 1 to our frame type, so
+      // 508 bytes fit into the largest packet we ask for (512).
       final chunk = max(20, min(device.mtuNow - 4, 508));
-      for (final f in _frames(payload, chunk)) {
+      for (final f in _frames(_changesFor(tag), chunk)) {
         await rx.write(f, withoutResponse: false);
       }
-      final reply = await done.future.timeout(const Duration(minutes: 3));
-      final env = jsonDecode(utf8.decode(gzip.decode(reply)));
-      final n = store.mergeRemote(Snapshot.fromJson(Map<String, dynamic>.from(env['data'])));
-      _lastSync[tag] = DateTime.now().millisecondsSinceEpoch;
-      onPeer(Peer(
-          id: tag,
-          name: env['name'] ?? 'Bluetooth device $tag',
-          transport: PeerTransport.bluetooth,
-          status: 'synced')
-        ..lastSync = DateTime.now());
-      onLog('Bluetooth: synced with ${env['name'] ?? tag} ($n change(s) received)');
-      return n;
+      return _mergeReply(tag, await reply.timeout(const Duration(minutes: 3)));
     } finally {
       _busy.remove(tag);
       try {
         await device.disconnect();
-      } catch (_) {}
+      } catch (_) {
+        // Already disconnected.
+      }
     }
+  }
+
+  Future<void> _connect(BluetoothDevice device) async {
+    await device.connect(license: License.nonprofit, timeout: const Duration(seconds: 20));
+    if (!Platform.isAndroid) return; // other systems negotiate this themselves
+    try {
+      await device.requestMtu(512);
+    } catch (_) {
+      // Keep the default packet size: slower, but it works.
+    }
+  }
+
+  /// The channels to write to ([rx], seen from the other device) and to
+  /// receive from ([tx]).
+  Future<({BluetoothCharacteristic rx, BluetoothCharacteristic tx})> _findCharacteristics(
+      BluetoothDevice device) async {
+    final services = await device.discoverServices();
+    final service = services.firstWhere((s) => s.uuid == Guid(_serviceUuid));
+    BluetoothCharacteristic find(String uuid) =>
+        service.characteristics.firstWhere((c) => c.uuid == Guid(uuid));
+    return (rx: find(_rxUuid), tx: find(_txUuid));
+  }
+
+  /// Starts listening and completes when the whole reply has arrived.
+  Future<Uint8List> _collectReply(BluetoothDevice device, BluetoothCharacteristic tx) {
+    final done = Completer<Uint8List>();
+    final assembler = _Assembler();
+    final sub = tx.onValueReceived.listen((frame) {
+      if (done.isCompleted) return;
+      try {
+        final message = assembler.add(frame);
+        if (message != null) done.complete(message);
+      } catch (e) {
+        done.completeError(e);
+      }
+    });
+    device.cancelWhenDisconnected(sub);
+    return done.future;
+  }
+
+  /// Our changes since the last sync with this device, compressed.
+  List<int> _changesFor(String tag) {
+    final last = _lastSync[tag] ?? 0;
+    // Go back one more day to allow for clock differences between devices.
+    final since = last == 0 ? 0 : last - const Duration(days: 1).inMilliseconds;
+    return gzip.encode(utf8.encode(jsonEncode({
+      'name': store.settings.deviceName,
+      'tag': _myTag,
+      'since': since,
+      'data': store.db.changedSince(since).toJson(),
+    })));
+  }
+
+  /// Merges the other device's changes and returns how many there were.
+  int _mergeReply(String tag, Uint8List reply) {
+    final env = jsonDecode(utf8.decode(gzip.decode(reply)));
+    final n = store.mergeRemote(Snapshot.fromJson(Map<String, dynamic>.from(env['data'])));
+    _lastSync[tag] = DateTime.now().millisecondsSinceEpoch;
+    onPeer(Peer(
+        id: tag,
+        name: env['name'] ?? 'Bluetooth device $tag',
+        transport: PeerTransport.bluetooth,
+        status: 'synced')
+      ..lastSync = DateTime.now());
+    onLog('Bluetooth: synced with ${env['name'] ?? tag} ($n change(s) received)');
+    return n;
   }
 }
