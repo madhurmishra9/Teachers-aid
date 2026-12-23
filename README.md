@@ -68,7 +68,7 @@ One Flutter codebase runs on **Windows, macOS, Linux, Android and iOS**.
 ## Setup
 
 ### 1. Get the app
-Each push builds every platform in GitHub Actions (`.github/workflows/build.yml`).
+Each pull request and each merge to `main` builds every platform in GitHub Actions (`.github/workflows/build.yml`).
 Download the build for your device from the run's **Artifacts**:
 `teachers-aid-android` (APK), `teachers-aid-windows`, `teachers-aid-macos`,
 `teachers-aid-linux`. iOS needs signing with your Apple developer account (see below).
