@@ -12,6 +12,36 @@ import 'package:excel/excel.dart' as xl;
 import '../models/models.dart';
 import 'store.dart';
 
+/// The students, exams and results that go into one workbook.
+class _ReportData {
+  final ClassGroup? classGroup;
+  final List<Student> students;
+  final List<Exam> exams;
+
+  /// Exam id -> student id -> that student's checked sheet.
+  final Map<String, Map<String, AnswerScript>> _results;
+
+  _ReportData(this.classGroup, this.students, this.exams, this._results);
+
+  Map<String, AnswerScript> resultsOf(Exam exam) => _results[exam.id]!;
+
+  /// The checked sheet of [student], or null if they were absent.
+  AnswerScript? result(Exam exam, Student student) => resultsOf(exam)[student.id];
+
+  /// Marks over all exams; a missed exam counts as 0.
+  double totalOf(Student student) => exams.fold(0.0, (sum, e) => sum + (result(e, student)?.total ?? 0));
+
+  double get maxTotal => exams.fold(0.0, (sum, e) => sum + e.maxMarks);
+
+  /// Subject name, with the exam name added when a subject has several exams.
+  String title(Exam exam) {
+    final subject = exam.subject.toLowerCase();
+    final sameSubject = exams.where((e) => e.subject.toLowerCase() == subject).length;
+    return sameSubject > 1 ? '${exam.subject} - ${exam.title}' : exam.subject;
+  }
+}
+
+/// Writes marks and attendance to an Excel workbook.
 class ExcelExporter {
   final AppStore store;
   ExcelExporter(this.store);
@@ -23,11 +53,19 @@ class ExcelExporter {
   );
   static final _bold = xl.CellStyle(bold: true);
 
+  /// Text cell.
   xl.CellValue _t(String s) => xl.TextCellValue(s);
+  /// Number cell: whole numbers without decimals, others with at most two.
   xl.CellValue _n(double v) => v == v.roundToDouble()
       ? xl.IntCellValue(v.toInt())
       : xl.DoubleCellValue(double.parse(v.toStringAsFixed(2)));
 
+  /// "AB" (absent) when there is no checked sheet.
+  xl.CellValue _marks(AnswerScript? script) => script == null ? _t('AB') : _n(script.total);
+
+  double _percent(num part, num whole) => whole == 0 ? 0 : part * 100 / whole;
+
+  /// Appends a row, optionally styled.
   void _row(xl.Sheet sheet, List<xl.CellValue?> cells, {xl.CellStyle? style}) {
     sheet.appendRow(cells);
     if (style == null) return;
@@ -40,6 +78,9 @@ class ExcelExporter {
   }
 
   final _usedNames = <String>{};
+
+  /// A valid, unused sheet name: Excel allows 31 characters, forbids
+  /// `[]:*?/\` and ignores upper / lower case when comparing names.
   String _sheetName(String raw) {
     var n = raw.replaceAll(RegExp(r'[\[\]:*?/\\]'), ' ').trim();
     if (n.length > 31) n = n.substring(0, 31);
@@ -57,20 +98,22 @@ class ExcelExporter {
     return candidate;
   }
 
-  /// Best graded script per student for an exam.
+  /// The newest checked sheet of every student for an exam.
   Map<String, AnswerScript> _resultsByStudent(Exam exam) {
-    final out = <String, AnswerScript>{};
-    for (final s in store.scriptsOf(exam.id)) {
-      if (s.studentId == null) continue;
-      if (s.status != ScriptStatus.graded && s.status != ScriptStatus.needsReview) {
-        continue;
+    final newest = <String, AnswerScript>{};
+    for (final script in store.scriptsOf(exam.id).where((s) => s.isChecked && s.studentId != null)) {
+      final previous = newest[script.studentId!];
+      if (previous == null || script.updatedAt > previous.updatedAt) {
+        newest[script.studentId!] = script;
       }
-      final prev = out[s.studentId!];
-      if (prev == null || s.updatedAt > prev.updatedAt) out[s.studentId!] = s;
     }
-    return out;
+    return newest;
   }
 
+  /// Builds the workbook and returns the .xlsx file contents.
+  ///
+  /// [subjectsAsRows] transposes the summary: subjects in rows, students in
+  /// columns. [fromDate] and [toDate] (yyyy-mm-dd) limit the attendance sheet.
   List<int> build({
     required String classId,
     required List<Exam> exams,
@@ -81,196 +124,207 @@ class ExcelExporter {
     String? toDate,
   }) {
     _usedNames.clear();
+    final data = _ReportData(
+      store.classById(classId),
+      store.studentsOf(classId),
+      exams,
+      {for (final e in exams) e.id: _resultsByStudent(e)},
+    );
+
     final excel = xl.Excel.createExcel();
-    final defaultSheet = excel.getDefaultSheet()!;
-    final students = store.studentsOf(classId);
-    final cls = store.classById(classId);
-
-    // Column titles: subject name, disambiguated when a subject has several exams.
-    final subjectCount = <String, int>{};
-    for (final e in exams) {
-      subjectCount[e.subject.toLowerCase()] =
-          (subjectCount[e.subject.toLowerCase()] ?? 0) + 1;
-    }
-    String title(Exam e) => (subjectCount[e.subject.toLowerCase()] ?? 0) > 1
-        ? '${e.subject} - ${e.title}'
-        : e.subject;
-    final results = {for (final e in exams) e.id: _resultsByStudent(e)};
-
-    // ---- Summary -----------------------------------------------------------
     final summaryName = _sheetName('Marks Summary');
-    excel.rename(defaultSheet, summaryName);
+    excel.rename(excel.getDefaultSheet()!, summaryName);
     final summary = excel[summaryName];
-    _row(summary, [
-      _t('${store.settings.schoolName.isEmpty ? '' : '${store.settings.schoolName} – '}'
-          'Class: ${cls?.name ?? ''} ${cls?.section ?? ''}'.trim())
-    ], style: _bold);
-    _row(summary, [_t('')]);
-
-    if (!subjectsAsRows) {
-      _row(summary, [
-        _t('Roll No'),
-        _t('Student Name'),
-        for (final e in exams) _t('${title(e)} (/${_fmt(e.maxMarks)})'),
-        _t('Total'),
-        _t('Max'),
-        _t('Percentage'),
-      ], style: _header);
-      for (final s in students) {
-        double total = 0, max = 0;
-        final cells = <xl.CellValue?>[_t(s.rollNo), _t(s.name)];
-        for (final e in exams) {
-          final r = results[e.id]![s.id];
-          if (r == null) {
-            cells.add(_t('AB'));
-          } else {
-            cells.add(_n(r.total));
-            total += r.total;
-          }
-          max += e.maxMarks;
-        }
-        cells
-          ..add(_n(total))
-          ..add(_n(max))
-          ..add(_n(max == 0 ? 0 : total * 100 / max));
-        _row(summary, cells);
-      }
-      // Class average row
-      final avg = <xl.CellValue?>[_t(''), _t('Class average')];
-      for (final e in exams) {
-        final vals = results[e.id]!.values.map((r) => r.total).toList();
-        avg.add(vals.isEmpty ? _t('-') : _n(vals.reduce((a, b) => a + b) / vals.length));
-      }
-      _row(summary, avg, style: _bold);
-      summary.setColumnWidth(1, 28);
-      for (var c = 2; c < exams.length + 5; c++) {
-        summary.setColumnWidth(c, 18);
-      }
+    _addSummaryTitle(summary, data);
+    if (subjectsAsRows) {
+      _addSummaryBySubject(summary, data);
     } else {
-      _row(summary, [
-        _t('Subject'),
-        _t('Max'),
-        for (final s in students) _t('${s.rollNo.isEmpty ? '' : '${s.rollNo} '}${s.name}'),
-      ], style: _header);
-      for (final e in exams) {
-        _row(summary, [
-          _t(title(e)),
-          _n(e.maxMarks),
-          for (final s in students)
-            results[e.id]![s.id] == null ? _t('AB') : _n(results[e.id]![s.id]!.total),
-        ]);
-      }
-      final totals = <xl.CellValue?>[_t('Total'), _n(exams.fold(0.0, (a, e) => a + e.maxMarks))];
-      final pct = <xl.CellValue?>[_t('Percentage'), _t('')];
-      final maxAll = exams.fold(0.0, (a, e) => a + e.maxMarks);
-      for (final s in students) {
-        final t = exams.fold(0.0, (a, e) => a + (results[e.id]![s.id]?.total ?? 0));
-        totals.add(_n(t));
-        pct.add(_n(maxAll == 0 ? 0 : t * 100 / maxAll));
-      }
-      _row(summary, totals, style: _bold);
-      _row(summary, pct, style: _bold);
-      summary.setColumnWidth(0, 28);
-      for (var c = 2; c < students.length + 2; c++) {
-        summary.setColumnWidth(c, 16);
-      }
+      _addSummaryByStudent(summary, data);
     }
 
-    // ---- Per-exam detail sheets -------------------------------------------
     if (includeQuestionSheets) {
       for (final e in exams) {
-        final qs = excel[_sheetName('${title(e)} Qs')];
-        _row(qs, [_t('${e.subject} – ${e.title} (${e.date})')], style: _bold);
-        _row(qs, [
-          _t('Roll No'),
-          _t('Student Name'),
-          for (final q in e.rubric) _t('Q${q.number} (/${_fmt(q.maxMarks)})'),
-          _t('Total (/${_fmt(e.maxMarks)})'),
-          _t('Percentage'),
-          _t('Status'),
-          _t('Overall feedback'),
-        ], style: _header);
-        final why = excel[_sheetName('${title(e)} Why')];
-        _row(why, [
-          _t('Roll No'),
-          _t('Student Name'),
-          _t('Question'),
-          _t('Marks'),
-          _t('Max'),
-          _t('Reason for marks'),
-        ], style: _header);
-        for (final s in students) {
-          final r = results[e.id]![s.id];
-          if (r == null) {
-            _row(qs, [_t(s.rollNo), _t(s.name), for (final _ in e.rubric) _t(''), _t('AB')]);
-            continue;
-          }
-          final byNum = {for (final g in r.grades) g.number: g};
-          _row(qs, [
-            _t(s.rollNo),
-            _t(s.name),
-            for (final q in e.rubric)
-              byNum[q.number] == null ? _t('') : _n(byNum[q.number]!.awarded),
-            _n(r.total),
-            _n(e.maxMarks == 0 ? 0 : r.total * 100 / e.maxMarks),
-            _t(r.status == ScriptStatus.needsReview ? 'Needs review' : 'Graded'),
-            _t(r.overallFeedback),
-          ]);
-          for (final g in r.grades) {
-            _row(why, [
-              _t(s.rollNo),
-              _t(s.name),
-              _t(g.number),
-              _n(g.awarded),
-              _n(g.maxMarks),
-              _t(g.reason),
-            ]);
-          }
-        }
-        qs.setColumnWidth(1, 28);
-        why.setColumnWidth(1, 28);
-        why.setColumnWidth(5, 90);
+        _addQuestionSheet(excel[_sheetName('${data.title(e)} Qs')], e, data);
+        _addReasonSheet(excel[_sheetName('${data.title(e)} Why')], e, data);
       }
     }
 
-    // ---- Attendance --------------------------------------------------------
     if (includeAttendance) {
-      final sessions = store.attendanceOf(classId).where((a) =>
-          (fromDate == null || a.date.compareTo(fromDate) >= 0) &&
-          (toDate == null || a.date.compareTo(toDate) <= 0)).toList();
+      final sessions = store.attendanceOf(classId).where((a) => _isBetween(a.date, fromDate, toDate)).toList();
       if (sessions.isNotEmpty) {
-        final att = excel[_sheetName('Attendance')];
-        _row(att, [
-          _t('Roll No'),
-          _t('Student Name'),
-          for (final a in sessions) _t(a.date),
-          _t('Present'),
-          _t('Days'),
-          _t('Attendance %'),
-        ], style: _header);
-        for (final s in students) {
-          var present = 0, days = 0;
-          final cells = <xl.CellValue?>[_t(s.rollNo), _t(s.name)];
-          for (final a in sessions) {
-            final m = a.marks[s.id];
-            cells.add(_t(m?.code ?? '-'));
-            if (m != null) {
-              days++;
-              if (m.countsAsPresent) present++;
-            }
-          }
-          cells
-            ..add(xl.IntCellValue(present))
-            ..add(xl.IntCellValue(days))
-            ..add(_n(days == 0 ? 0 : present * 100 / days));
-          _row(att, cells);
-        }
-        att.setColumnWidth(1, 28);
+        _addAttendanceSheet(excel[_sheetName('Attendance')], sessions, data.students);
       }
     }
 
     excel.setDefaultSheet(summaryName);
     return excel.encode()!;
+  }
+
+  /// Dates are yyyy-mm-dd, so comparing them as text gives calendar order.
+  static bool _isBetween(String date, String? from, String? to) =>
+      (from == null || date.compareTo(from) >= 0) && (to == null || date.compareTo(to) <= 0);
+
+  void _addSummaryTitle(xl.Sheet sheet, _ReportData data) {
+    final school = store.settings.schoolName;
+    final cls = data.classGroup;
+    final title = '${school.isEmpty ? '' : '$school – '}Class: ${cls?.name ?? ''} ${cls?.section ?? ''}';
+    _row(sheet, [_t(title.trim())], style: _bold);
+    // The library skips rows without cells, so a blank row needs an empty one.
+    _row(sheet, [_t('')]);
+  }
+
+  /// Summary with one row per student and one column per subject.
+  void _addSummaryByStudent(xl.Sheet sheet, _ReportData data) {
+    _row(sheet, [
+      _t('Roll No'),
+      _t('Student Name'),
+      for (final e in data.exams) _t('${data.title(e)} (/${_fmt(e.maxMarks)})'),
+      _t('Total'),
+      _t('Max'),
+      _t('Percentage'),
+    ], style: _header);
+    for (final s in data.students) {
+      final total = data.totalOf(s);
+      _row(sheet, [
+        _t(s.rollNo),
+        _t(s.name),
+        for (final e in data.exams) _marks(data.result(e, s)),
+        _n(total),
+        _n(data.maxTotal),
+        _n(_percent(total, data.maxTotal)),
+      ]);
+    }
+    _row(sheet, [
+      _t(''),
+      _t('Class average'),
+      for (final e in data.exams) _average(data.resultsOf(e).values),
+    ], style: _bold);
+
+    sheet.setColumnWidth(1, 28);
+    for (var c = 2; c < data.exams.length + 5; c++) {
+      sheet.setColumnWidth(c, 18);
+    }
+  }
+
+  xl.CellValue _average(Iterable<AnswerScript> scripts) {
+    if (scripts.isEmpty) return _t('-');
+    return _n(scripts.fold(0.0, (sum, r) => sum + r.total) / scripts.length);
+  }
+
+  /// Summary with one row per subject and one column per student.
+  void _addSummaryBySubject(xl.Sheet sheet, _ReportData data) {
+    _row(sheet, [
+      _t('Subject'),
+      _t('Max'),
+      for (final s in data.students) _t('${s.rollNo} ${s.name}'.trimLeft()),
+    ], style: _header);
+    for (final e in data.exams) {
+      _row(sheet, [
+        _t(data.title(e)),
+        _n(e.maxMarks),
+        for (final s in data.students) _marks(data.result(e, s)),
+      ]);
+    }
+    _row(sheet, [
+      _t('Total'),
+      _n(data.maxTotal),
+      for (final s in data.students) _n(data.totalOf(s)),
+    ], style: _bold);
+    _row(sheet, [
+      _t('Percentage'),
+      _t(''),
+      for (final s in data.students) _n(_percent(data.totalOf(s), data.maxTotal)),
+    ], style: _bold);
+
+    sheet.setColumnWidth(0, 28);
+    for (var c = 2; c < data.students.length + 2; c++) {
+      sheet.setColumnWidth(c, 16);
+    }
+  }
+
+  /// Marks for every question of one exam.
+  void _addQuestionSheet(xl.Sheet sheet, Exam exam, _ReportData data) {
+    _row(sheet, [_t('${exam.subject} – ${exam.title} (${exam.date})')], style: _bold);
+    _row(sheet, [
+      _t('Roll No'),
+      _t('Student Name'),
+      for (final q in exam.rubric) _t('Q${q.number} (/${_fmt(q.maxMarks)})'),
+      _t('Total (/${_fmt(exam.maxMarks)})'),
+      _t('Percentage'),
+      _t('Status'),
+      _t('Overall feedback'),
+    ], style: _header);
+    for (final s in data.students) {
+      _row(sheet, [_t(s.rollNo), _t(s.name), ..._questionCells(exam, data.result(exam, s))]);
+    }
+    sheet.setColumnWidth(1, 28);
+  }
+
+  List<xl.CellValue> _questionCells(Exam exam, AnswerScript? script) {
+    if (script == null) {
+      return [for (final _ in exam.rubric) _t(''), _t('AB')];
+    }
+    final awarded = {for (final g in script.grades) g.number: g.awarded};
+    return [
+      for (final q in exam.rubric) awarded.containsKey(q.number) ? _n(awarded[q.number]!) : _t(''),
+      _n(script.total),
+      _n(_percent(script.total, exam.maxMarks)),
+      _t(script.status == ScriptStatus.needsReview ? 'Needs review' : 'Graded'),
+      _t(script.overallFeedback),
+    ];
+  }
+
+  /// The reason for every mark of one exam, one row per student and question.
+  void _addReasonSheet(xl.Sheet sheet, Exam exam, _ReportData data) {
+    _row(sheet, [
+      _t('Roll No'),
+      _t('Student Name'),
+      _t('Question'),
+      _t('Marks'),
+      _t('Max'),
+      _t('Reason for marks'),
+    ], style: _header);
+    for (final s in data.students) {
+      for (final g in data.result(exam, s)?.grades ?? const <QuestionGrade>[]) {
+        _row(sheet, [
+          _t(s.rollNo),
+          _t(s.name),
+          _t(g.number),
+          _n(g.awarded),
+          _n(g.maxMarks),
+          _t(g.reason),
+        ]);
+      }
+    }
+    sheet.setColumnWidth(1, 28);
+    sheet.setColumnWidth(5, 90);
+  }
+
+  /// One row per student and one column per day, with totals.
+  void _addAttendanceSheet(xl.Sheet sheet, List<AttendanceSession> sessions, List<Student> students) {
+    _row(sheet, [
+      _t('Roll No'),
+      _t('Student Name'),
+      for (final a in sessions) _t(a.date),
+      _t('Present'),
+      _t('Days'),
+      _t('Attendance %'),
+    ], style: _header);
+    for (final s in students) {
+      // Days without an entry for this student don't count against them.
+      final marks = [for (final a in sessions) a.marks[s.id]];
+      final days = marks.nonNulls.length;
+      final present = marks.nonNulls.where((m) => m.countsAsPresent).length;
+      _row(sheet, [
+        _t(s.rollNo),
+        _t(s.name),
+        for (final m in marks) _t(m?.code ?? '-'),
+        xl.IntCellValue(present),
+        xl.IntCellValue(days),
+        _n(_percent(present, days)),
+      ]);
+    }
+    sheet.setColumnWidth(1, 28);
   }
 }
 

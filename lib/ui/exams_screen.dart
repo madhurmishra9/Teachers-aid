@@ -1,3 +1,7 @@
+// Paper checking: the list of exams and, for each exam, its marking scheme,
+// answer sheets and results.
+
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
@@ -15,6 +19,7 @@ import 'scan_screen.dart';
 import 'script_screen.dart';
 import 'shell_actions.dart';
 
+/// All exams, optionally limited to one class.
 class ExamsScreen extends StatefulWidget {
   const ExamsScreen({super.key});
   @override
@@ -65,32 +70,33 @@ class _ExamsScreenState extends State<ExamsScreen> {
               : ListView(
                   padding: const EdgeInsets.only(bottom: 88),
                   children: [
-                    for (final e in exams)
-                      Builder(builder: (context) {
-                        final scripts = store.scriptsOf(e.id);
-                        final done = scripts
-                            .where((s) => s.status == ScriptStatus.graded || s.status == ScriptStatus.needsReview)
-                            .length;
-                        final cls = store.classById(e.classId);
-                        return ListTile(
-                          leading: const CircleAvatar(child: Icon(Icons.description_outlined)),
-                          title: Text('${e.subject} – ${e.title}'),
-                          subtitle: Text('${cls?.name ?? 'No class'} ${cls?.section ?? ''} · ${e.date} · '
-                              '${e.rubric.isEmpty ? 'no marking scheme' : '${fmtMarks(e.maxMarks)} marks'} · '
-                              '$done/${scripts.length} sheets checked'),
-                          trailing: const Icon(Icons.chevron_right),
-                          onTap: () => Navigator.push(
-                              context, MaterialPageRoute(builder: (_) => ExamDetailScreen(examId: e.id))),
-                        );
-                      }),
+                    for (final e in exams) _examTile(store, e),
                   ],
                 ),
         ),
       ]),
     );
   }
+
+  Widget _examTile(AppStore store, Exam e) {
+    final scripts = store.scriptsOf(e.id);
+    final checked = scripts.where((s) => s.isChecked).length;
+    final cls = store.classById(e.classId);
+    return ListTile(
+      leading: const CircleAvatar(child: Icon(Icons.description_outlined)),
+      title: Text('${e.subject} – ${e.title}'),
+      subtitle: Text('${cls?.name ?? 'No class'} ${cls?.section ?? ''} · ${e.date} · '
+          '${e.rubric.isEmpty ? 'no marking scheme' : '${fmtMarks(e.maxMarks)} marks'} · '
+          '$checked/${scripts.length} sheets checked'),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: () => Navigator.push(
+          context, MaterialPageRoute(builder: (_) => ExamDetailScreen(examId: e.id))),
+    );
+  }
 }
 
+/// Asks for class, subject and name, then creates the exam and opens it.
+/// [template] is an exam prepared from a generated question paper.
 Future<Exam?> newExamDialog(BuildContext context, AppStore store, {Exam? template}) async {
   if (store.classes.isEmpty) {
     showSnack(context, 'Create a class with its students first (Classes tab).');
@@ -140,6 +146,7 @@ Future<Exam?> newExamDialog(BuildContext context, AppStore store, {Exam? templat
   return exam;
 }
 
+/// One exam with its three steps: paper and key, answer sheets, results.
 class ExamDetailScreen extends StatelessWidget {
   final String examId;
   const ExamDetailScreen({super.key, required this.examId});
@@ -200,6 +207,7 @@ class _SetupTabState extends State<_SetupTab> {
   late final keyText = TextEditingController(text: widget.exam.answerKeyText);
   late final instructions = TextEditingController(text: widget.exam.gradingInstructions);
 
+  /// Adds photos or PDFs to [target], a file list of this exam.
   Future<void> _addFiles(AppStore store, List<String> target, {bool camera = false}) async {
     if (camera) {
       final n = await capturePhoto(store);
@@ -210,6 +218,7 @@ class _SetupTabState extends State<_SetupTab> {
     store.upsertExam(widget.exam);
   }
 
+  /// Lets the AI write the marking scheme from the paper and answer key.
   Future<void> _build(AppStore store) async {
     widget.exam
       ..answerKeyText = keyText.text
@@ -236,6 +245,7 @@ class _SetupTabState extends State<_SetupTab> {
     }
   }
 
+  /// Dialog for a new question of the marking scheme, or for changing [q].
   Future<void> _editQuestion(AppStore store, [RubricQuestion? q]) async {
     final number = TextEditingController(text: q?.number ?? '${widget.exam.rubric.length + 1}');
     final marks = TextEditingController(text: q == null ? '' : fmtMarks(q.maxMarks));
@@ -286,6 +296,7 @@ class _SetupTabState extends State<_SetupTab> {
     store.upsertExam(widget.exam);
   }
 
+  /// Card with the photos / PDFs of the question paper or the answer key.
   Widget _files(AppStore store, String title, List<String> files) {
     return Card(
       child: Padding(
@@ -330,49 +341,11 @@ class _SetupTabState extends State<_SetupTab> {
       children: [
         _files(store, '1. Question paper', exam.questionPaperFiles),
         _files(store, '2. Answer key / marking scheme (optional – the AI can write one)', exam.answerKeyFiles),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Column(children: [
-              TextField(
-                controller: keyText,
-                maxLines: null,
-                decoration: const InputDecoration(
-                    labelText: 'Typed answer key or notes (optional)',
-                    hintText: 'e.g. Q1 (b), Q2 (d)… or key points for long answers'),
-                onChanged: (v) {
-                  exam.answerKeyText = v;
-                  store.upsertExam(exam);
-                },
-              ),
-              TextField(
-                controller: instructions,
-                maxLines: null,
-                decoration: const InputDecoration(
-                    labelText: 'Instructions for checking (optional)',
-                    hintText: 'e.g. Deduct ½ mark for missing units. Ignore spelling mistakes.'),
-                onChanged: (v) {
-                  exam.gradingInstructions = v;
-                  store.upsertExam(exam);
-                },
-              ),
-            ]),
-          ),
-        ),
+        _notesCard(store),
         const SizedBox(height: 8),
         const Align(alignment: Alignment.centerLeft, child: AiEngineChip()),
         const SizedBox(height: 4),
-        FilledButton.icon(
-          onPressed: building ? null : () => _build(store),
-          icon: building
-              ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-              : const Icon(Icons.auto_awesome),
-          label: Text(building
-              ? 'Reading the paper…'
-              : exam.rubric.isEmpty
-                  ? '3. Build marking scheme with AI'
-                  : 'Rebuild marking scheme with AI'),
-        ),
+        _buildButton(store),
         const SizedBox(height: 16),
         Row(children: [
           Expanded(
@@ -397,35 +370,82 @@ class _SetupTabState extends State<_SetupTab> {
             store.upsertExam(exam);
           },
           children: [
-            for (var i = 0; i < exam.rubric.length; i++)
-              Card(
-                key: ValueKey('q$i-${exam.rubric[i].number}'),
-                child: ListTile(
-                  leading: ReorderableDragStartListener(index: i, child: const Icon(Icons.drag_indicator)),
-                  title: Text('Q${exam.rubric[i].number}  ·  ${fmtMarks(exam.rubric[i].maxMarks)} marks'),
-                  subtitle: Text(
-                    [
-                      exam.rubric[i].question,
-                      if (exam.rubric[i].modelAnswer.isNotEmpty) 'Answer: ${exam.rubric[i].modelAnswer}',
-                    ].join('\n'),
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  onTap: () => _editQuestion(store, exam.rubric[i]),
-                  trailing: IconButton(
-                    icon: const Icon(Icons.delete_outline),
-                    onPressed: () {
-                      exam.rubric.removeAt(i);
-                      store.upsertExam(exam);
-                    },
-                  ),
-                ),
-              ),
+            for (final (i, q) in exam.rubric.indexed) _questionCard(store, i, q),
           ],
         ),
       ],
     );
   }
+
+  /// Typed answer key and special checking instructions.
+  Widget _notesCard(AppStore store) {
+    final exam = widget.exam;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(children: [
+          TextField(
+            controller: keyText,
+            maxLines: null,
+            decoration: const InputDecoration(
+                labelText: 'Typed answer key or notes (optional)',
+                hintText: 'e.g. Q1 (b), Q2 (d)… or key points for long answers'),
+            onChanged: (v) {
+              exam.answerKeyText = v;
+              store.upsertExam(exam);
+            },
+          ),
+          TextField(
+            controller: instructions,
+            maxLines: null,
+            decoration: const InputDecoration(
+                labelText: 'Instructions for checking (optional)',
+                hintText: 'e.g. Deduct ½ mark for missing units. Ignore spelling mistakes.'),
+            onChanged: (v) {
+              exam.gradingInstructions = v;
+              store.upsertExam(exam);
+            },
+          ),
+        ]),
+      ),
+    );
+  }
+
+  Widget _buildButton(AppStore store) {
+    if (building) {
+      return FilledButton.icon(
+          onPressed: null, icon: buttonSpinner, label: const Text('Reading the paper…'));
+    }
+    return FilledButton.icon(
+      onPressed: () => _build(store),
+      icon: const Icon(Icons.auto_awesome),
+      label: Text(widget.exam.rubric.isEmpty
+          ? '3. Build marking scheme with AI'
+          : 'Rebuild marking scheme with AI'),
+    );
+  }
+
+  /// One question of the marking scheme: tap to edit, drag to reorder.
+  Widget _questionCard(AppStore store, int index, RubricQuestion q) => Card(
+        key: ValueKey('q$index-${q.number}'),
+        child: ListTile(
+          leading: ReorderableDragStartListener(index: index, child: const Icon(Icons.drag_indicator)),
+          title: Text('Q${q.number}  ·  ${fmtMarks(q.maxMarks)} marks'),
+          subtitle: Text(
+            [q.question, if (q.modelAnswer.isNotEmpty) 'Answer: ${q.modelAnswer}'].join('\n'),
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+          ),
+          onTap: () => _editQuestion(store, q),
+          trailing: IconButton(
+            icon: const Icon(Icons.delete_outline),
+            onPressed: () {
+              widget.exam.rubric.removeAt(index);
+              store.upsertExam(widget.exam);
+            },
+          ),
+        ),
+      );
 }
 
 // ---------------------------------------------------------------------------
@@ -457,96 +477,42 @@ class _SheetsTabState extends State<_SheetsTab> {
         _ => Theme.of(c).colorScheme.outline,
       };
 
+  String _label(ScriptStatus s) => switch (s) {
+        ScriptStatus.pending => 'Waiting',
+        ScriptStatus.grading => 'Checking',
+        ScriptStatus.graded => 'Checked',
+        ScriptStatus.needsReview => 'Needs review',
+        ScriptStatus.failed => 'Failed',
+      };
+
+  void _checkAll(BatchGrader grader) {
+    if (widget.exam.rubric.isEmpty) {
+      showSnack(context, 'Build the marking scheme first (Paper & key tab).');
+      return;
+    }
+    grader.run(widget.exam);
+  }
+
+  Future<void> _recheckAll(BatchGrader grader, int sheetCount) async {
+    final sure = await confirm(context, 'Check every sheet again?',
+        'All $sheetCount sheets will be re-checked, replacing current marks (including your edits).',
+        ok: 'Re-check');
+    if (sure) grader.run(widget.exam, regradeAll: true);
+  }
+
   @override
   Widget build(BuildContext context) {
     final store = context.watch<AppStore>();
     final grader = context.watch<BatchGrader>();
-    final exam = widget.exam;
-    final all = store.scriptsOf(exam.id);
-    final scripts = filter == null ? all : all.where((s) => s.status == filter).toList();
-    final todo = all.where((s) => s.status == ScriptStatus.pending || s.status == ScriptStatus.failed).length;
-    final runningHere = grader.running && grader.examId == exam.id;
-
-    int count(ScriptStatus s) => all.where((x) => x.status == s).length;
+    final all = store.scriptsOf(widget.exam.id);
+    final shown = filter == null ? all : all.where((s) => s.status == filter).toList();
+    // The grader handles one exam at a time, which may be a different one.
+    final runningHere = grader.running && grader.examId == widget.exam.id;
 
     return Column(children: [
-      Padding(
-        padding: const EdgeInsets.all(12),
-        child: Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
-          const AiEngineChip(),
-          FilledButton.tonalIcon(
-            onPressed: () => Navigator.push(
-                context, MaterialPageRoute(builder: (_) => ScanScreen(examId: exam.id))),
-            icon: const Icon(Icons.add_a_photo),
-            label: const Text('Add answer sheets'),
-          ),
-          if (!runningHere)
-            FilledButton.icon(
-              onPressed: todo == 0 || grader.running
-                  ? null
-                  : () {
-                      if (exam.rubric.isEmpty) {
-                        showSnack(context, 'Build the marking scheme first (Paper & key tab).');
-                        return;
-                      }
-                      grader.run(exam);
-                    },
-              icon: const Icon(Icons.auto_awesome),
-              label: Text('Check all ($todo)'),
-            )
-          else
-            OutlinedButton.icon(
-                onPressed: grader.cancel, icon: const Icon(Icons.stop), label: const Text('Stop')),
-          if (!grader.running && all.isNotEmpty)
-            TextButton(
-              onPressed: () async {
-                if (await confirm(context, 'Check every sheet again?',
-                    'All ${all.length} sheets will be re-checked, replacing current marks (including your edits).',
-                    ok: 'Re-check')) {
-                  grader.run(exam, regradeAll: true);
-                }
-              },
-              child: const Text('Re-check all'),
-            ),
-        ]),
-      ),
-      if (runningHere)
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: Column(children: [
-            LinearProgressIndicator(value: grader.total == 0 ? null : grader.done / grader.total),
-            const SizedBox(height: 4),
-            Text('Checked ${grader.done} of ${grader.total}'
-                '${grader.failed > 0 ? ' · ${grader.failed} failed' : ''}'
-                ' · ${aiConcurrency(store.settings)} at a time'),
-          ]),
-        ),
-      if (all.isNotEmpty)
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: Row(children: [
-            ChoiceChip(label: Text('All ${all.length}'), selected: filter == null,
-                onSelected: (_) => setState(() => filter = null)),
-            for (final s in [ScriptStatus.pending, ScriptStatus.graded, ScriptStatus.needsReview, ScriptStatus.failed])
-              if (count(s) > 0)
-                Padding(
-                  padding: const EdgeInsets.only(left: 6),
-                  child: ChoiceChip(
-                    avatar: Icon(_icon(s), size: 16, color: _color(context, s)),
-                    label: Text('${switch (s) {
-                      ScriptStatus.pending => 'Waiting',
-                      ScriptStatus.graded => 'Checked',
-                      ScriptStatus.needsReview => 'Needs review',
-                      ScriptStatus.failed => 'Failed',
-                      ScriptStatus.grading => 'Checking',
-                    }} ${count(s)}'),
-                    selected: filter == s,
-                    onSelected: (_) => setState(() => filter = s),
-                  ),
-                ),
-          ]),
-        ),
+      _actions(grader, all, runningHere: runningHere),
+      if (runningHere) _progress(store, grader),
+      if (all.isNotEmpty) _filterChips(all),
       Expanded(
         child: all.isEmpty
             ? const EmptyState(
@@ -555,43 +521,120 @@ class _SheetsTabState extends State<_SheetsTab> {
                 message: 'Photograph each student\'s sheet one after another, or import many '
                     'scans at once. Photos taken on a phone appear here on your computer after sync.')
             : ListView.builder(
-                itemCount: scripts.length,
-                itemBuilder: (_, i) {
-                  final s = scripts[i];
-                  final st = store.studentById(s.studentId);
-                  final name = st?.name ??
-                      (s.detectedName.isNotEmpty ? '${s.detectedName} (not matched)' : 'Sheet ${all.indexOf(s) + 1}');
-                  final graded = s.status == ScriptStatus.graded || s.status == ScriptStatus.needsReview;
-                  return ListTile(
-                    leading: s.pageFiles.isEmpty
-                        ? const Icon(Icons.image_not_supported)
-                        : MediaThumb(store: store, name: s.pageFiles.first, size: 44),
-                    title: Text(name),
-                    subtitle: Text(
-                      [
-                        '${s.pageFiles.length} page(s)',
-                        if (s.error.isNotEmpty) s.error,
-                      ].join(' · '),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                      if (graded)
-                        Text('${fmtMarks(s.total)}/${fmtMarks(exam.maxMarks)}',
-                            style: Theme.of(context).textTheme.titleMedium),
-                      const SizedBox(width: 8),
-                      s.status == ScriptStatus.grading
-                          ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                          : Icon(_icon(s.status), color: _color(context, s.status)),
-                    ]),
-                    onTap: () => Navigator.push(
-                        context, MaterialPageRoute(builder: (_) => ScriptScreen(scriptId: s.id))),
-                  );
-                },
+                itemCount: shown.length,
+                itemBuilder: (_, i) => _sheetTile(store, shown[i], all.indexOf(shown[i]) + 1),
               ),
       ),
     ]);
   }
+
+  /// Buttons to add sheets and to start, stop or repeat the checking.
+  Widget _actions(BatchGrader grader, List<AnswerScript> all, {required bool runningHere}) {
+    final waiting =
+        all.where((s) => s.status == ScriptStatus.pending || s.status == ScriptStatus.failed).length;
+    final canStart = waiting > 0 && !grader.running;
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+        const AiEngineChip(),
+        FilledButton.tonalIcon(
+          onPressed: () => Navigator.push(
+              context, MaterialPageRoute(builder: (_) => ScanScreen(examId: widget.exam.id))),
+          icon: const Icon(Icons.add_a_photo),
+          label: const Text('Add answer sheets'),
+        ),
+        if (runningHere)
+          OutlinedButton.icon(
+              onPressed: grader.cancel, icon: const Icon(Icons.stop), label: const Text('Stop'))
+        else
+          FilledButton.icon(
+            onPressed: canStart ? () => _checkAll(grader) : null,
+            icon: const Icon(Icons.auto_awesome),
+            label: Text('Check all ($waiting)'),
+          ),
+        if (!grader.running && all.isNotEmpty)
+          TextButton(
+            onPressed: () => _recheckAll(grader, all.length),
+            child: const Text('Re-check all'),
+          ),
+      ]),
+    );
+  }
+
+  Widget _progress(AppStore store, BatchGrader grader) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Column(children: [
+          LinearProgressIndicator(value: grader.total == 0 ? null : grader.done / grader.total),
+          const SizedBox(height: 4),
+          Text('Checked ${grader.done} of ${grader.total}'
+              '${grader.failed > 0 ? ' · ${grader.failed} failed' : ''}'
+              ' · ${aiConcurrency(store.settings)} at a time'),
+        ]),
+      );
+
+  /// "All" plus one chip for every status that occurs.
+  Widget _filterChips(List<AnswerScript> all) {
+    int count(ScriptStatus status) => all.where((s) => s.status == status).length;
+    const filters = [
+      ScriptStatus.pending,
+      ScriptStatus.graded,
+      ScriptStatus.needsReview,
+      ScriptStatus.failed,
+    ];
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Row(children: [
+        ChoiceChip(
+            label: Text('All ${all.length}'),
+            selected: filter == null,
+            onSelected: (_) => setState(() => filter = null)),
+        for (final status in filters.where((s) => count(s) > 0))
+          Padding(
+            padding: const EdgeInsets.only(left: 6),
+            child: ChoiceChip(
+              avatar: Icon(_icon(status), size: 16, color: _color(context, status)),
+              label: Text('${_label(status)} ${count(status)}'),
+              selected: filter == status,
+              onSelected: (_) => setState(() => filter = status),
+            ),
+          ),
+      ]),
+    );
+  }
+
+  /// [number] is the sheet's position, used while the student is unknown.
+  Widget _sheetTile(AppStore store, AnswerScript s, int number) => ListTile(
+        leading: s.pageFiles.isEmpty
+            ? const Icon(Icons.image_not_supported)
+            : MediaThumb(store: store, name: s.pageFiles.first, size: 44),
+        title: Text(_studentName(store, s) ?? 'Sheet $number'),
+        subtitle: Text(
+          ['${s.pageFiles.length} page(s)', if (s.error.isNotEmpty) s.error].join(' · '),
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+          if (s.isChecked)
+            Text('${fmtMarks(s.total)}/${fmtMarks(widget.exam.maxMarks)}',
+                style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(width: 8),
+          _statusIcon(s.status),
+        ]),
+        onTap: () => Navigator.push(
+            context, MaterialPageRoute(builder: (_) => ScriptScreen(scriptId: s.id))),
+      );
+
+  /// The assigned student, or the name read from the sheet, if any.
+  String? _studentName(AppStore store, AnswerScript s) {
+    final student = store.studentById(s.studentId);
+    if (student != null) return student.name;
+    return s.detectedName.isEmpty ? null : '${s.detectedName} (not matched)';
+  }
+
+  Widget _statusIcon(ScriptStatus status) => status == ScriptStatus.grading
+      ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+      : Icon(_icon(status), color: _color(context, status));
 }
 
 // ---------------------------------------------------------------------------
@@ -606,17 +649,10 @@ class _ResultsTab extends StatelessWidget {
   Widget build(BuildContext context) {
     final store = context.watch<AppStore>();
     final students = store.studentsOf(exam.classId);
-    final byStudent = <String, AnswerScript>{};
-    for (final s in store.scriptsOf(exam.id)) {
-      if (s.studentId != null &&
-          (s.status == ScriptStatus.graded || s.status == ScriptStatus.needsReview)) {
-        byStudent[s.studentId!] = s;
-      }
-    }
-    final totals = byStudent.values.map((s) => s.total).toList();
-    final avg = totals.isEmpty ? 0.0 : totals.reduce((a, b) => a + b) / totals.length;
-    final hi = totals.isEmpty ? 0.0 : totals.reduce((a, b) => a > b ? a : b);
-    final lo = totals.isEmpty ? 0.0 : totals.reduce((a, b) => a < b ? a : b);
+    final byStudent = {
+      for (final s in store.scriptsOf(exam.id))
+        if (s.isChecked && s.studentId != null) s.studentId!: s,
+    };
 
     return ListView(
       padding: const EdgeInsets.all(12),
@@ -625,38 +661,19 @@ class _ResultsTab extends StatelessWidget {
           FilledButton.tonalIcon(
             icon: const Icon(Icons.table_chart),
             label: const Text('Excel for this exam'),
-            onPressed: () async {
-              final bytes = ExcelExporter(store).build(
-                  classId: exam.classId, exams: [exam], includeAttendance: false);
-              await saveOrShare(context, Uint8List.fromList(bytes),
-                  '${exam.subject}_${exam.title}_marks.xlsx'.replaceAll(' ', '_'),
-                  mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-            },
+            onPressed: () => _exportExcel(context, store),
           ),
           FilledButton.tonalIcon(
             icon: const Icon(Icons.picture_as_pdf),
             label: const Text('Marked copies (PDF)'),
             onPressed: byStudent.isEmpty
                 ? null
-                : () async {
-                    showSnack(context, 'Preparing ${byStudent.length} marked sheets…');
-                    final ordered = [
-                      for (final s in students)
-                        if (byStudent[s.id] != null) byStudent[s.id]!
-                    ];
-                    final bytes = await PdfExporter(store).markedScripts(exam, ordered);
-                    if (context.mounted) {
-                      await saveOrShare(context, bytes,
-                          '${exam.subject}_${exam.title}_marked.pdf'.replaceAll(' ', '_'),
-                          mimeType: 'application/pdf');
-                    }
-                  },
+                : () => _exportMarkedCopies(context, store, [for (final s in students) ?byStudent[s.id]]),
           ),
         ]),
         const SizedBox(height: 12),
-        if (totals.isNotEmpty)
-          Text('Checked ${totals.length} of ${students.length} · average ${fmtMarks(avg)} · '
-              'highest ${fmtMarks(hi)} · lowest ${fmtMarks(lo)} (out of ${fmtMarks(exam.maxMarks)})'),
+        if (byStudent.isNotEmpty)
+          Text(_statistics([for (final s in byStudent.values) s.total], students.length)),
         const SizedBox(height: 8),
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
@@ -668,28 +685,57 @@ class _ResultsTab extends StatelessWidget {
               for (final q in exam.rubric) DataColumn(numeric: true, label: Text('Q${q.number}')),
               DataColumn(numeric: true, label: Text('Total /${fmtMarks(exam.maxMarks)}')),
             ],
-            rows: [
-              for (final s in students)
-                DataRow(
-                  onSelectChanged: byStudent[s.id] == null
-                      ? null
-                      : (_) => Navigator.push(context,
-                          MaterialPageRoute(builder: (_) => ScriptScreen(scriptId: byStudent[s.id]!.id))),
-                  cells: [
-                    DataCell(Text(s.rollNo)),
-                    DataCell(Text(s.name)),
-                    for (final q in exam.rubric)
-                      DataCell(Text(() {
-                        final g = byStudent[s.id]?.grades.where((g) => g.number == q.number);
-                        return (g == null || g.isEmpty) ? '' : fmtMarks(g.first.awarded);
-                      }())),
-                    DataCell(Text(byStudent[s.id] == null ? 'AB' : fmtMarks(byStudent[s.id]!.total))),
-                  ],
-                ),
-            ],
+            rows: [for (final s in students) _resultRow(context, s, byStudent[s.id])],
           ),
         ),
       ],
     );
+  }
+
+  /// Average, highest and lowest total. [totals] must not be empty.
+  String _statistics(List<double> totals, int studentCount) {
+    final average = totals.reduce((a, b) => a + b) / totals.length;
+    final highest = totals.reduce(max);
+    final lowest = totals.reduce(min);
+    return 'Checked ${totals.length} of $studentCount · average ${fmtMarks(average)} · '
+        'highest ${fmtMarks(highest)} · lowest ${fmtMarks(lowest)} (out of ${fmtMarks(exam.maxMarks)})';
+  }
+
+  /// Marks of one student; "AB" (absent) if there is no checked sheet.
+  DataRow _resultRow(BuildContext context, Student student, AnswerScript? script) {
+    String marksFor(RubricQuestion q) {
+      final grade = script?.grades.where((g) => g.number == q.number).firstOrNull;
+      return grade == null ? '' : fmtMarks(grade.awarded);
+    }
+
+    return DataRow(
+      onSelectChanged: script == null
+          ? null
+          : (_) => Navigator.push(
+              context, MaterialPageRoute(builder: (_) => ScriptScreen(scriptId: script.id))),
+      cells: [
+        DataCell(Text(student.rollNo)),
+        DataCell(Text(student.name)),
+        for (final q in exam.rubric) DataCell(Text(marksFor(q))),
+        DataCell(Text(script == null ? 'AB' : fmtMarks(script.total))),
+      ],
+    );
+  }
+
+  Future<void> _exportExcel(BuildContext context, AppStore store) async {
+    final bytes =
+        ExcelExporter(store).build(classId: exam.classId, exams: [exam], includeAttendance: false);
+    await saveOrShare(context, Uint8List.fromList(bytes),
+        '${exam.subject}_${exam.title}_marks.xlsx'.replaceAll(' ', '_'),
+        mimeType: excelMimeType);
+  }
+
+  Future<void> _exportMarkedCopies(
+      BuildContext context, AppStore store, List<AnswerScript> scripts) async {
+    showSnack(context, 'Preparing ${scripts.length} marked sheets…');
+    final bytes = await PdfExporter(store).markedScripts(exam, scripts);
+    if (!context.mounted) return;
+    await saveOrShare(context, bytes, '${exam.subject}_${exam.title}_marked.pdf'.replaceAll(' ', '_'),
+        mimeType: pdfMimeType);
   }
 }

@@ -1,3 +1,5 @@
+// App entry point: loads the data, starts sync and shows the main window.
+
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
@@ -52,6 +54,7 @@ class TeachersAidApp extends StatelessWidget {
   }
 }
 
+/// One entry of the main navigation.
 class _Dest {
   final String label;
   final IconData icon;
@@ -60,6 +63,7 @@ class _Dest {
   const _Dest(this.label, this.icon, this.selected, this.build);
 }
 
+/// Main window: a side rail on wide screens, a bottom bar on phones.
 class HomeShell extends StatefulWidget {
   const HomeShell({super.key});
   @override
@@ -69,6 +73,7 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> {
   int index = 0;
 
+  // Screens navigate by position in this list, e.g. onNavigate(6) = Settings.
   late final List<_Dest> dests = [
     _Dest('Home', Icons.space_dashboard_outlined, Icons.space_dashboard,
         () => HomeScreen(onNavigate: (i) => setState(() => index = i))),
@@ -84,29 +89,35 @@ class _HomeShellState extends State<HomeShell> {
   Widget build(BuildContext context) {
     final wide = MediaQuery.sizeOf(context).width >= 760;
     final body = dests[index].build();
-    if (wide) {
-      return Scaffold(
-        body: Row(children: [
-          NavigationRail(
-            selectedIndex: index,
-            labelType: NavigationRailLabelType.all,
-            onDestinationSelected: (i) => setState(() => index = i),
-            leading: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Icon(Icons.school, size: 32, color: Theme.of(context).colorScheme.primary),
-            ),
-            destinations: [
-              for (final d in dests)
-                NavigationRailDestination(
-                    icon: Icon(d.icon), selectedIcon: Icon(d.selected), label: Text(d.label)),
-            ],
+    return wide ? _wideLayout(context, body) : _phoneLayout(body);
+  }
+
+  Widget _wideLayout(BuildContext context, Widget body) {
+    return Scaffold(
+      body: Row(children: [
+        NavigationRail(
+          selectedIndex: index,
+          labelType: NavigationRailLabelType.all,
+          onDestinationSelected: (i) => setState(() => index = i),
+          leading: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Icon(Icons.school, size: 32, color: Theme.of(context).colorScheme.primary),
           ),
-          const VerticalDivider(width: 1),
-          Expanded(child: body),
-        ]),
-      );
-    }
-    // Phones: five tabs at the bottom, Devices and Settings in the top bar.
+          destinations: [
+            for (final d in dests)
+              NavigationRailDestination(
+                  icon: Icon(d.icon), selectedIcon: Icon(d.selected), label: Text(d.label)),
+          ],
+        ),
+        const VerticalDivider(width: 1),
+        Expanded(child: body),
+      ]),
+    );
+  }
+
+  /// Five tabs at the bottom; Devices and Settings are in the top bar.
+  Widget _phoneLayout(Widget body) {
+    // Resizing a wide window can leave a screen selected that has no tab.
     final bottomIndex = index < 5 ? index : 0;
     return Scaffold(
       body: body,

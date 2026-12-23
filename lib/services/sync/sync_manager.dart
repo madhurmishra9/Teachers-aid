@@ -11,23 +11,25 @@ import 'ble_sync.dart';
 import 'lan_sync.dart';
 import 'sync_common.dart';
 
+/// Runs both kinds of sync and holds the devices found and the activity log.
 class SyncManager extends ChangeNotifier {
   final AppStore store;
   late final LanSync lan;
   late final BleSync ble;
 
-  final Map<String, Peer> peers = {};
+  final Map<String, Peer> peers = {}; // "wifi:<id>" or "bluetooth:<tag>" -> device
   final List<String> log = [];
   bool syncing = false;
   Timer? _periodic;
   Timer? _debounce;
-  bool _applyingRemote = false;
+  bool _applyingRemote = false; // ignore changes that come from a sync itself
 
   SyncManager(this.store) {
     lan = LanSync(store, onPeer: _onPeer, onLog: _log, onChanged: () {});
     ble = BleSync(store, onPeer: _onPeer, onLog: _log);
   }
 
+  /// Starts syncing now, after local changes and every few minutes.
   Future<void> start() async {
     await _startTransports();
     store.addListener(_onLocalChange);
@@ -73,6 +75,7 @@ class SyncManager extends ChangeNotifier {
   /// Errors raised in the background by networking plugins.
   void reportError(Object e) => _log('Background sync error: $e');
 
+  /// Adds a line with the time to the activity log, newest first.
   void _log(String m) {
     final t = DateTime.now();
     log.insert(0,
@@ -81,6 +84,7 @@ class SyncManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Adds or updates a device. A new one on Wi-Fi is synced right away.
   void _onPeer(Peer p) {
     final key = '${p.transport.name}:${p.id}';
     final existing = peers[key];
@@ -101,12 +105,15 @@ class SyncManager extends ChangeNotifier {
     }
   }
 
+  /// Waits until the teacher pauses for a few seconds, then syncs.
   void _onLocalChange() {
     if (_applyingRemote || syncing) return;
     _debounce?.cancel();
     _debounce = Timer(const Duration(seconds: 8), () => syncAll(quiet: true));
   }
 
+  /// Syncs with one Wi-Fi device. [quiet] keeps routine syncs out of the log.
+  /// Bluetooth devices are synced by [BleSync] when a scan finds them.
   Future<void> syncPeer(Peer p, {bool quiet = false}) async {
     if (p.transport != PeerTransport.wifi) return;
     try {
@@ -127,6 +134,7 @@ class SyncManager extends ChangeNotifier {
     }
   }
 
+  /// Syncs with every known device.
   Future<void> syncAll({bool quiet = false}) async {
     if (syncing) return;
     syncing = true;

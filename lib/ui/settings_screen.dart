@@ -9,6 +9,10 @@ import 'ai_engine_widgets.dart';
 import 'common.dart';
 import 'shell_actions.dart';
 
+/// AI engine, school name and backup.
+///
+/// [standalone] is true when opened as its own page (on phones) rather than
+/// as a tab of the main window.
 class SettingsScreen extends StatefulWidget {
   final bool standalone;
   const SettingsScreen({super.key, this.standalone = false});

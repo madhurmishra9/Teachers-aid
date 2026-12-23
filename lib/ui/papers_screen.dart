@@ -12,6 +12,7 @@ import 'common.dart';
 import 'exams_screen.dart';
 import 'shell_actions.dart';
 
+/// List of question papers set with the app.
 class PapersScreen extends StatelessWidget {
   const PapersScreen({super.key});
 
@@ -51,6 +52,7 @@ class PapersScreen extends StatelessWidget {
   }
 }
 
+/// Form for a new question paper.
 class NewPaperScreen extends StatefulWidget {
   const NewPaperScreen({super.key});
   @override
@@ -183,10 +185,12 @@ class _NewPaperScreenState extends State<NewPaperScreen> {
   }
 }
 
+/// A generated paper: edit questions, print it or use it for checking.
 class PaperDetailScreen extends StatelessWidget {
   final String paperId;
   const PaperDetailScreen({super.key, required this.paperId});
 
+  /// Dialog to change the question, its marks, options and answer.
   Future<void> _editQuestion(BuildContext context, AppStore store, QuestionPaper p, PaperQuestion q) async {
     final text = TextEditingController(text: q.text);
     final marks = TextEditingController(text: fmtMarks(q.marks));
@@ -256,34 +260,7 @@ class PaperDetailScreen extends StatelessWidget {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          Wrap(spacing: 8, runSpacing: 8, children: [
-            FilledButton.tonalIcon(
-              icon: const Icon(Icons.print),
-              label: const Text('Question paper PDF'),
-              onPressed: () async {
-                final b = await PdfExporter(store).questionPaper(p);
-                if (context.mounted) {
-                  await saveOrShare(context, b, '${p.title}.pdf'.replaceAll(' ', '_'), mimeType: 'application/pdf');
-                }
-              },
-            ),
-            FilledButton.tonalIcon(
-              icon: const Icon(Icons.key),
-              label: const Text('With answer key'),
-              onPressed: () async {
-                final b = await PdfExporter(store).questionPaper(p, withAnswers: true);
-                if (context.mounted) {
-                  await saveOrShare(context, b, '${p.title}_answer_key.pdf'.replaceAll(' ', '_'),
-                      mimeType: 'application/pdf');
-                }
-              },
-            ),
-            FilledButton.icon(
-              icon: const Icon(Icons.fact_check),
-              label: const Text('Use for checking'),
-              onPressed: () => newExamDialog(context, store, template: PaperGenerator.toExam(p, '')),
-            ),
-          ]),
+          _actions(context, store, p),
           const SizedBox(height: 16),
           Text('${p.subject}${p.gradeLevel.isEmpty ? '' : ' · ${p.gradeLevel}'} · '
               '${fmtMarks(p.totalMarks)} marks · ${p.durationMinutes} minutes',
@@ -292,27 +269,64 @@ class PaperDetailScreen extends StatelessWidget {
             const SizedBox(height: 8),
             Text(p.generalInstructions, style: t.textTheme.bodySmall),
           ],
-          for (final s in p.sections) ...[
-            const SizedBox(height: 16),
-            Text(s.title, style: t.textTheme.titleMedium),
-            if (s.instructions.isNotEmpty) Text(s.instructions, style: t.textTheme.bodySmall),
-            for (final q in s.questions)
-              Card(
-                child: ListTile(
-                  leading: Text('${q.number}.', style: t.textTheme.titleSmall),
-                  title: Text(q.text),
-                  subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    for (var i = 0; i < q.options.length; i++)
-                      Text('(${String.fromCharCode(97 + i)}) ${q.options[i]}'),
-                    const SizedBox(height: 4),
-                    Text('Answer: ${q.answer}', style: TextStyle(color: t.colorScheme.primary)),
-                  ]),
-                  trailing: Text('[${fmtMarks(q.marks)}]'),
-                  onTap: () => _editQuestion(context, store, p, q),
-                ),
-              ),
-          ],
+          for (final s in p.sections) ..._section(context, store, p, s),
         ],
+      ),
+    );
+  }
+
+  Widget _actions(BuildContext context, AppStore store, QuestionPaper p) =>
+      Wrap(spacing: 8, runSpacing: 8, children: [
+        FilledButton.tonalIcon(
+          icon: const Icon(Icons.print),
+          label: const Text('Question paper PDF'),
+          onPressed: () => _exportPdf(context, store, p),
+        ),
+        FilledButton.tonalIcon(
+          icon: const Icon(Icons.key),
+          label: const Text('With answer key'),
+          onPressed: () => _exportPdf(context, store, p, withAnswers: true),
+        ),
+        FilledButton.icon(
+          icon: const Icon(Icons.fact_check),
+          label: const Text('Use for checking'),
+          onPressed: () => newExamDialog(context, store, template: PaperGenerator.toExam(p, '')),
+        ),
+      ]);
+
+  Future<void> _exportPdf(BuildContext context, AppStore store, QuestionPaper p,
+      {bool withAnswers = false}) async {
+    final bytes = await PdfExporter(store).questionPaper(p, withAnswers: withAnswers);
+    if (!context.mounted) return;
+    await saveOrShare(
+        context, bytes, '${p.title}${withAnswers ? '_answer_key' : ''}.pdf'.replaceAll(' ', '_'),
+        mimeType: pdfMimeType);
+  }
+
+  List<Widget> _section(BuildContext context, AppStore store, QuestionPaper p, PaperSection s) {
+    final t = Theme.of(context);
+    return [
+      const SizedBox(height: 16),
+      Text(s.title, style: t.textTheme.titleMedium),
+      if (s.instructions.isNotEmpty) Text(s.instructions, style: t.textTheme.bodySmall),
+      for (final q in s.questions) _questionCard(context, store, p, q),
+    ];
+  }
+
+  /// One question with its options and answer; tap to edit.
+  Widget _questionCard(BuildContext context, AppStore store, QuestionPaper p, PaperQuestion q) {
+    final t = Theme.of(context);
+    return Card(
+      child: ListTile(
+        leading: Text('${q.number}.', style: t.textTheme.titleSmall),
+        title: Text(q.text),
+        subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          for (final (i, option) in q.options.indexed) Text('(${optionLetter(i)}) $option'),
+          const SizedBox(height: 4),
+          Text('Answer: ${q.answer}', style: TextStyle(color: t.colorScheme.primary)),
+        ]),
+        trailing: Text('[${fmtMarks(q.marks)}]'),
+        onTap: () => _editQuestion(context, store, p, q),
       ),
     );
   }

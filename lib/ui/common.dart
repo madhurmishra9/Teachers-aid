@@ -9,19 +9,23 @@ import 'package:share_plus/share_plus.dart';
 
 import '../services/store.dart';
 
+/// Marks without needless decimals: 3 rather than 3.0, but 2.5.
 String fmtMarks(double v) =>
     v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(1);
 
+/// Today as yyyy-mm-dd, the date format used throughout the data.
 String todayIso() => DateTime.now().toIso8601String().substring(0, 10);
 
 bool get isMobile => Platform.isAndroid || Platform.isIOS;
 
+/// Shows a short message at the bottom, replacing any earlier one.
 void showSnack(BuildContext context, String message) {
   ScaffoldMessenger.of(context)
     ..hideCurrentSnackBar()
     ..showSnackBar(SnackBar(content: Text(message)));
 }
 
+/// Asks before something that cannot be undone. True if the user agreed.
 Future<bool> confirm(BuildContext context, String title, String message,
     {String ok = 'Delete'}) async {
   final r = await showDialog<bool>(
@@ -38,6 +42,7 @@ Future<bool> confirm(BuildContext context, String title, String message,
   return r ?? false;
 }
 
+/// Asks for one text. Null if the user cancelled.
 Future<String?> promptText(BuildContext context, String title,
     {String initial = '', String hint = '', int maxLines = 1}) async {
   final ctrl = TextEditingController(text: initial);
@@ -59,6 +64,9 @@ Future<String?> promptText(BuildContext context, String title,
     ),
   );
 }
+
+const pdfMimeType = 'application/pdf';
+const excelMimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
 /// Saves an exported file: share sheet on phones, save dialog on computers.
 Future<void> saveOrShare(BuildContext context, Uint8List bytes, String fileName,
@@ -113,6 +121,10 @@ Future<String?> capturePhoto(AppStore store) async {
 
 bool get cameraAvailable => isMobile;
 
+/// The small busy indicator used inside buttons.
+const buttonSpinner = SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2));
+
+/// Friendly placeholder for lists that have nothing in them yet.
 class EmptyState extends StatelessWidget {
   final IconData icon;
   final String title;
